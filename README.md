@@ -70,7 +70,7 @@
 3. 选择：
 
 ```text
-[1] 导出本机登录状态（创建备份）
+[1] 导出本机登录状态
 ```
 
 4. 看到 `[成功] 登录凭据已导出到:` 表示导出成功
@@ -346,7 +346,7 @@ migrate-workbuddy-login.bat install "D:\Users\张三\.workbuddy"
 ## 脚本菜单说明
 
 ```text
-[1] 导出本机登录状态（创建备份）
+[1] 导出本机登录状态
 [2] 导入到 WorkBuddy     (.workbuddy)
 [3] 导入到 WorkBuddy AI  (.workbuddy-ai)
 [4] 导入到自定义配置目录

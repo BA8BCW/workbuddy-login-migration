@@ -46,14 +46,8 @@ echo ============================================================
 echo            WorkBuddy 登录凭据迁移工具
 echo ============================================================
 echo.
-echo   备份目录: %BACKUP_DIR%
-if exist "%BACKUP_AUTH%" (
-    echo   当前状态: 已找到备份，可以导入
-) else (
-    echo   当前状态: 未找到备份，请先在源电脑上导出
-)
 echo.
-echo   [1] 导出本机登录状态（创建备份）
+echo   [1] 导出本机登录状态
 echo   [2] 导入到 WorkBuddy     (.workbuddy)
 echo   [3] 导入到 WorkBuddy AI  (.workbuddy-ai)
 echo   [4] 导入到自定义配置目录
