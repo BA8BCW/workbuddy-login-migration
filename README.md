@@ -357,18 +357,20 @@ migrate-workbuddy-login.bat install "D:\Users\张三\.workbuddy"
 
 ---
 
-## 进阶工具（Rust 引擎 + PowerShell 图形界面）
+## 进阶工具（Rust 引擎 + 原生 GUI exe + 多账号）
 
-除批处理脚本外，项目还提供一个用 Rust 编写的命令行引擎，以及一个可选的 PowerShell 图形界面。
+除批处理脚本外，项目还提供一个用 Rust 编写的命令行引擎和一个独立的原生图形界面程序 `workbuddy-gui.exe`。两者都用 Rust 编译为单个 exe，启动快、无需 .NET / PowerShell / Python 等运行时。
 
 ### 组件一览
 
 ```text
 .
 ├── migrate-workbuddy-login.bat      # 零依赖批处理脚本
-├── start-gui.cmd                    # 双击启动图形界面
-├── Cargo.toml / src/main.rs         # Rust 引擎（导出/导入/校验/解密/恢复）
-├── gui/WorkBuddy-Migrate-Gui.ps1    # PowerShell 图形界面
+├── start-gui.cmd                    # 双击启动图形界面（优先启动 workbuddy-gui.exe）
+├── Cargo.toml / src/lib.rs          # 共享核心库（加密、迁移引擎、多账号存储）
+├── src/main.rs                      # Rust 命令行引擎 workbuddy-migrate
+├── src/bin/gui.rs                   # 原生图形界面 workbuddy-gui（基于 egui/eframe）
+├── gui/WorkBuddy-Migrate-Gui.ps1    # 旧版 PowerShell 图形界面（保留作回退）
 └── scripts/
     ├── build-release.ps1            # 构建发布产物（dist + zip + SHA256）
     ├── install.ps1                  # 安装到当前用户并加入 PATH
@@ -384,17 +386,25 @@ cargo build --release
 cargo test
 ```
 
-生成的程序位于 `target\release\workbuddy-migrate.exe`。
+生成两个程序：
+
+- `target\release\workbuddy-migrate.exe`：命令行引擎
+- `target\release\workbuddy-gui.exe`：原生图形界面（单 exe）
 
 #### 命令列表
 
 | 命令 | 说明 |
 | --- | --- |
 | `export` | 导出当前用户登录凭据到备份目录 |
-| `install [备份目录]` | 校验备份后导入目标 WorkBuddy；支持 `--kind`、`--target-dir`、`--no-launch` |
+| `install [备份目录]` | 校验备份后导入目标 WorkBuddy；支持 `--kind`、`--target-dir`、`--no-launch`、`--account`、`--accounts-dir` |
 | `restore` | 用 `.bak` 恢复目标原来的登录文件，可选 `--launch` |
 | `verify [备份路径]` | 校验登录文件结构和信封 `keyId`，可选解密校验令牌是否过期 |
 | `decrypt [备份路径]` | 解密登录字段，输出明文 JSON（敏感，注意保管） |
+| `accounts list` | 列出多账号库中保存的账号 |
+| `accounts export` | 把当前登录导出为多账号库中的一个账号 |
+| `accounts rename` | 重命名账号备注 |
+| `accounts remove` | 删除已保存账号 |
+| `gui` | 启动同级目录下的 `workbuddy-gui.exe` |
 
 #### 使用示例
 
@@ -425,6 +435,51 @@ rem 用 .bak 恢复目标登录文件
 workbuddy-migrate restore
 ```
 
+#### 多账号管理
+
+多账号库默认目录（按优先级）：
+
+1. 环境变量 `WORKBUDDY_ACCOUNTS_DIR`
+2. 程序 exe 所在目录下的 `workbuddy-accounts`
+
+目录结构：
+
+```text
+workbuddy-accounts/
+├── index.json                 # 账号索引与元数据
+└── <账号ID>/
+    ├── meta.json              # 该账号的备注、昵称、手机号、UID、导出时间等
+    ├── keyblob                # 可选
+    └── auth/
+        └── workbuddy-desktop.info
+```
+
+常用命令：
+
+```bat
+rem 把当前 WorkBuddy 登录导出为名为“主账号”的账号（同名会覆盖）
+workbuddy-migrate accounts export --label "主账号"
+
+rem 把当前 WorkBuddy AI 登录导出为另一个账号
+workbuddy-migrate accounts export --config-dir "%USERPROFILE%\.workbuddy-ai" --label "工作号"
+
+rem 指定账号库目录，并带上密钥以解析昵称/手机号
+workbuddy-migrate accounts export --label "主账号" --dir D:\wb-accounts --key <base64>
+
+rem 列出已保存账号（加 --json 输出 JSON）
+workbuddy-migrate accounts list
+
+rem 用已保存账号直接登录 WorkBuddy / WorkBuddy AI
+workbuddy-migrate install --account "主账号" --kind workbuddy
+workbuddy-migrate install --account "主账号" --kind workbuddy-ai
+
+rem 重命名 / 删除账号
+workbuddy-migrate accounts rename "主账号" "个人号"
+workbuddy-migrate accounts remove "个人号"
+```
+
+密码学说明：账号库只保存 WorkBuddy 原始加密后的登录文件，不会额外以明文存储令牌；`meta.json` 里的昵称、手机号只有在提供密钥时才会写入，否则尝试从 `account-snapshot.json` 读取昵称。
+
 #### 关于 `at-rest` 密钥
 
 - 密钥通过 `--key <base64>` 或环境变量 `WORKBUDDY_AT_REST_KEY` 传入
@@ -437,39 +492,43 @@ workbuddy-migrate restore
 - 操作日志默认写入 `%TEMP%\workbuddy-migrate.log`
 - 可通过环境变量 `WORKBUDDY_MIGRATE_LOG` 指定日志文件位置
 
-### 2. PowerShell 图形界面
+### 2. 原生图形界面 `workbuddy-gui.exe`
 
-需要 Windows PowerShell 5.1 或 PowerShell 7。推荐先构建 `workbuddy-migrate.exe` 以启用全部功能（校验、解密、恢复）；未构建时仍可通过批处理回退完成导出与导入。
+`workbuddy-gui.exe` 是用 Rust + egui/eframe 编译的独立原生 GUI，单个 exe 即可运行，启动快、无需额外运行时。中文界面，自动加载系统自带的微软雅黑字体。
 
-启动方式（任选其一）：
+启动方式：
 
-- 双击项目根目录下的 `start-gui.cmd`
-- 或运行：
+- 双击 `dist\workbuddy-gui.exe`（或项目根目录的 `start-gui.cmd`）
+- 或命令行运行 `workbuddy-migrate gui`
 
-```bat
-powershell -NoProfile -ExecutionPolicy Bypass -File gui\WorkBuddy-Migrate-Gui.ps1
-```
+#### 多账号登录功能
 
-界面功能：
+界面维护一个本地“账号库”（默认在 exe 同级的 `workbuddy-accounts\`），可以保存多个 WorkBuddy 账号并在它们之间一键切换：
+
+1. 先登录需要保存的账号，点击 **导出当前登录为新账号...**，填写备注名（如“主账号”“工作号”）
+2. 账号会出现在列表中，显示备注、昵称、手机号、UID、导出时间和令牌有效期状态
+3. 选中某个账号后：
+   - **一键登录 WorkBuddy**：写入 `%USERPROFILE%\.workbuddy` 并启动 WorkBuddy
+   - **一键登录 WorkBuddy AI**：写入 `%USERPROFILE%\.workbuddy-ai` 并启动 WorkBuddy AI
+   - **导入到自定义目录...**：选择任意包含 `auth` 的配置目录
+4. 需要切换账号时，直接选中另一个账号再点“一键登录”即可
+
+其他功能：
 
 | 元素 | 说明 |
 | --- | --- |
-| 顶部状态 | 显示引擎、备份目录与备份状态 |
-| 加密密钥输入框 | 可选，用于校验/解密；可勾选“显示”查看明文 |
-| 1. 导出本机登录状态 | 导出当前登录凭据到备份目录 |
-| 2. 导入到 WorkBuddy | 导入到 `%USERPROFILE%\.workbuddy` |
-| 3. 导入到 WorkBuddy AI | 导入到 `%USERPROFILE%\.workbuddy-ai` |
-| 4. 导入到自定义目录... | 选择任意包含 `auth` 的配置目录 |
-| 5. 校验备份结构 | 校验文件结构、字段数、`keyId` 与元数据过期时间 |
-| 6. 校验并解密（需要密钥） | 使用输入框中的密钥解密并验证令牌 |
-| 7. 解密到 JSON 文件... | 解密并保存为明文 JSON 文件 |
-| 8. 恢复 WorkBuddy 备份(.bak) | 用 `.bak` 恢复原登录文件 |
-| 打开备份文件夹 | 在资源管理器中打开备份目录 |
-| 清空日志 | 清空运行日志 |
+| 顶部状态 | 显示当前 WorkBuddy / WorkBuddy AI 的登录状态和 UID |
+| 加密密钥输入框 | 可选；导出时用于解析昵称/手机号，校验/解密时用于解密令牌；可勾选“显示” |
+| 来源下拉框 | 选择从 WorkBuddy 还是 WorkBuddy AI 导出当前登录 |
+| 刷新 / 打开账号库目录 | 重新读取账号列表 / 在资源管理器中打开账号库 |
+| 校验选中账号 | 校验结构、keyId、元数据过期时间；填写密钥时进一步解密验证令牌 |
+| 解密到 JSON... | 导出明文 JSON（包含令牌，注意保管） |
+| 重命名 / 删除 | 修改备注名 / 删除账号备份（删除前会确认） |
+| 运行日志 | 实时显示每一步结果，可清空 |
 
-界面下方是实时日志输出区域，所有操作结果都会显示在日志中。
+> 账号库包含登录令牌，请勿把 `workbuddy-accounts\` 目录分享给他人。`workbuddy-login-backup\` 与 `workbuddy-accounts\` 都已在 `.gitignore` 中忽略。
 
-脚本以 UTF-8（带 BOM）保存，以兼容 Windows PowerShell 5.1 的中文显示。
+旧版 PowerShell 图形界面 `gui\WorkBuddy-Migrate-Gui.ps1` 保留作为回退方案（当 `workbuddy-gui.exe` 不存在时，`start-gui.cmd` 会使用它）。
 
 ### 3. 自动构建与发布脚本
 
@@ -483,8 +542,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 1. 运行 `cargo test`（可用 `-SkipTests` 跳过）
 2. 执行 `cargo build --release`
-3. 在 `dist\` 下汇总 `workbuddy-migrate.exe`、批处理脚本、GUI 脚本、README、LICENSE
-4. 生成 `dist\SHA256SUMS.txt`
+3. 在 `dist\` 下汇总 `workbuddy-migrate.exe`、`workbuddy-gui.exe`、批处理脚本、`start-gui.cmd`、回退 GUI 脚本、README、LICENSE
+4. 生成 `dist\SHA256SUMS.txt`（包含两个 exe 的 SHA-256）
 5. 打包 `workbuddy-login-migration-win-x64.zip`
 
 #### 安装到当前用户
@@ -496,16 +555,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 
 脚本会：
 
-- 复制程序到 `%LOCALAPPDATA%\Programs\WorkBuddy-Login-Migrate`
-- 创建 `WorkBuddy-Migrate-GUI.cmd` 启动器
+- 复制 `workbuddy-migrate.exe`、`workbuddy-gui.exe`、`start-gui.cmd` 等到 `%LOCALAPPDATA%\Programs\WorkBuddy-Login-Migrate`
 - 将该目录加入当前用户 PATH
+- 账号库默认位于程序所在目录的 `workbuddy-accounts\`（可用环境变量 `WORKBUDDY_ACCOUNTS_DIR` 覆盖）
 
 #### 发布到 GitHub Releases
 
 需要先完成 `gh auth login`：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Tag v0.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Tag v0.3.0
 ```
 
 脚本会调用 `build-release.ps1`，然后：

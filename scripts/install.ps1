@@ -29,6 +29,8 @@ if ($Build -or -not (Test-Path $exeSource)) {
 Write-Host "[2/3] Installing to $InstallDir ..."
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Force $exeSource (Join-Path $InstallDir "workbuddy-migrate.exe")
+$guiExe = Join-Path $Root "target\release\workbuddy-gui.exe"
+if (Test-Path $guiExe) { Copy-Item -Force $guiExe (Join-Path $InstallDir "workbuddy-gui.exe") }
 Copy-Item -Force (Join-Path $Root "migrate-workbuddy-login.bat") $InstallDir
 $Gui = Join-Path $Root "gui\WorkBuddy-Migrate-Gui.ps1"
 if (Test-Path $Gui) { Copy-Item -Force $Gui $InstallDir }

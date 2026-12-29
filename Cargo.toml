@@ -1,15 +1,25 @@
 [package]
 name = "workbuddy-migrate"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "WorkBuddy login credential migration, verification and decryption tool"
+description = "WorkBuddy login credential migration, multi-account manager and GUI tool"
+
+[[bin]]
+name = "workbuddy-migrate"
+path = "src/main.rs"
+
+[[bin]]
+name = "workbuddy-gui"
+path = "src/bin/gui.rs"
 
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -18,3 +28,4 @@ sha2 = "0.10"
 strip = true
 lto = true
 codegen-units = 1
+opt-level = 3

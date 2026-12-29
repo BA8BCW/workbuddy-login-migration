@@ -1,5 +1,6 @@
 # 登录凭据备份（绝不应提交）
 workbuddy-login-backup/
+workbuddy-accounts/
 *.bak
 
 # Rust 构建与发布产物

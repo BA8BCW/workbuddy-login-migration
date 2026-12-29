@@ -38,6 +38,7 @@ try {
     New-Item -ItemType Directory -Path $Dist | Out-Null
 
     Copy-Item (Join-Path $Root "target\release\workbuddy-migrate.exe") $Dist
+    Copy-Item (Join-Path $Root "target\release\workbuddy-gui.exe") $Dist
     Copy-Item (Join-Path $Root "migrate-workbuddy-login.bat") $Dist
     Copy-Item (Join-Path $Root "start-gui.cmd") $Dist
     $Gui = Join-Path $Root "gui\WorkBuddy-Migrate-Gui.ps1"
@@ -48,9 +49,13 @@ try {
     Copy-Item (Join-Path $Root "LICENSE") $Dist
 
     Write-Host "[4/4] Creating checksums and zip..."
-    $exe = Join-Path $Dist "workbuddy-migrate.exe"
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
-    "$hash  workbuddy-migrate.exe" | Set-Content -Encoding ASCII (Join-Path $Dist "SHA256SUMS.txt")
+    $sumLines = foreach ($name in @("workbuddy-migrate.exe", "workbuddy-gui.exe")) {
+        $exe = Join-Path $Dist $name
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+        "$hash  $name"
+    }
+    $hash = ($sumLines | Select-Object -First 1) -replace '\s+.*$', ''
+    $sumLines | Set-Content -Encoding ASCII (Join-Path $Dist "SHA256SUMS.txt")
 
     $zip = Join-Path $Root "workbuddy-login-migration-win-x64.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
