@@ -366,6 +366,7 @@ migrate-workbuddy-login.bat install "D:\Users\张三\.workbuddy"
 ```text
 .
 ├── migrate-workbuddy-login.bat      # 零依赖批处理脚本
+├── start-gui.cmd                    # 双击启动图形界面
 ├── Cargo.toml / src/main.rs         # Rust 引擎（导出/导入/校验/解密/恢复）
 ├── gui/WorkBuddy-Migrate-Gui.ps1    # PowerShell 图形界面
 └── scripts/
@@ -438,30 +439,37 @@ workbuddy-migrate restore
 
 ### 2. PowerShell 图形界面
 
-需要 Windows PowerShell 5.1 或 PowerShell 7，且已构建 `workbuddy-migrate.exe`。
+需要 Windows PowerShell 5.1 或 PowerShell 7。推荐先构建 `workbuddy-migrate.exe` 以启用全部功能（校验、解密、恢复）；未构建时仍可通过批处理回退完成导出与导入。
 
-启动方式：
+启动方式（任选其一）：
+
+- 双击项目根目录下的 `start-gui.cmd`
+- 或运行：
 
 ```bat
 powershell -NoProfile -ExecutionPolicy Bypass -File gui\WorkBuddy-Migrate-Gui.ps1
 ```
 
-界面提供以下按钮：
+界面功能：
 
-| 按钮 | 说明 |
+| 元素 | 说明 |
 | --- | --- |
-| 1. Export current login | 导出当前登录凭据 |
-| 2. Install into WorkBuddy | 导入到 WorkBuddy |
-| 3. Install into WorkBuddy AI | 导入到 WorkBuddy AI |
-| 4. Install into custom dir... | 选择自定义配置目录 |
-| 5. Verify backup structure | 校验备份结构 |
-| 6. Verify + decrypt (needs key) | 使用输入框中的密钥校验并解密 |
-| 7. Decrypt to JSON file... | 解密并保存为 JSON 文件 |
-| 8. Restore WorkBuddy .bak | 用 `.bak` 恢复 |
-| Open backup folder | 打开备份目录 |
-| Clear log | 清空日志 |
+| 顶部状态 | 显示引擎、备份目录与备份状态 |
+| 加密密钥输入框 | 可选，用于校验/解密；可勾选“显示”查看明文 |
+| 1. 导出本机登录状态 | 导出当前登录凭据到备份目录 |
+| 2. 导入到 WorkBuddy | 导入到 `%USERPROFILE%\.workbuddy` |
+| 3. 导入到 WorkBuddy AI | 导入到 `%USERPROFILE%\.workbuddy-ai` |
+| 4. 导入到自定义目录... | 选择任意包含 `auth` 的配置目录 |
+| 5. 校验备份结构 | 校验文件结构、字段数、`keyId` 与元数据过期时间 |
+| 6. 校验并解密（需要密钥） | 使用输入框中的密钥解密并验证令牌 |
+| 7. 解密到 JSON 文件... | 解密并保存为明文 JSON 文件 |
+| 8. 恢复 WorkBuddy 备份(.bak) | 用 `.bak` 恢复原登录文件 |
+| 打开备份文件夹 | 在资源管理器中打开备份目录 |
+| 清空日志 | 清空运行日志 |
 
-界面上方会显示引擎与备份目录路径，下方是实时日志输出区域。
+界面下方是实时日志输出区域，所有操作结果都会显示在日志中。
+
+脚本以 UTF-8（带 BOM）保存，以兼容 Windows PowerShell 5.1 的中文显示。
 
 ### 3. 自动构建与发布脚本
 

@@ -39,7 +39,7 @@ try {
 
     Copy-Item (Join-Path $Root "target\release\workbuddy-migrate.exe") $Dist
     Copy-Item (Join-Path $Root "migrate-workbuddy-login.bat") $Dist
-    Copy-Item (Join-Path $Root "WorkBuddy-Migrate-Gui.ps1") $Dist -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $Root "start-gui.cmd") $Dist
     $Gui = Join-Path $Root "gui\WorkBuddy-Migrate-Gui.ps1"
     if (Test-Path $Gui) {
         Copy-Item $Gui (Join-Path $Dist "WorkBuddy-Migrate-Gui.ps1")

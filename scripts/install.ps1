@@ -35,11 +35,8 @@ if (Test-Path $Gui) { Copy-Item -Force $Gui $InstallDir }
 Copy-Item -Force (Join-Path $Root "README.md") $InstallDir
 Copy-Item -Force (Join-Path $Root "LICENSE") $InstallDir
 
-$launcher = Join-Path $InstallDir "WorkBuddy-Migrate-GUI.cmd"
-@"
-@echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0WorkBuddy-Migrate-Gui.ps1"
-"@ | Set-Content -Encoding ASCII $launcher
+Copy-Item -Force (Join-Path $Root "start-gui.cmd") $InstallDir
+$launcher = Join-Path $InstallDir "start-gui.cmd"
 
 Write-Host "[3/3] Adding install directory to user PATH..."
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
