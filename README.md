@@ -70,10 +70,10 @@
 3. 选择：
 
 ```text
-[1] Export login state from this PC (create backup)
+[1] 导出本机登录状态（创建备份）
 ```
 
-4. 看到 `[OK] Exported login credential to:` 表示导出成功
+4. 看到 `[成功] 登录凭据已导出到:` 表示导出成功
 5. 把整个脚本目录（包括 `migrate-workbuddy-login.bat` 和 `workbuddy-login-backup` 文件夹）复制到目标电脑
 
 #### 第二步：在目标电脑导入
@@ -83,9 +83,9 @@
 3. 按目标产品选择：
 
 ```text
-[2] Install into WorkBuddy     (.workbuddy)
-[3] Install into WorkBuddy AI  (.workbuddy-ai)
-[4] Install into a custom config directory
+[2] 导入到 WorkBuddy     (.workbuddy)
+[3] 导入到 WorkBuddy AI  (.workbuddy-ai)
+[4] 导入到自定义配置目录
 ```
 
 4. 脚本会自动执行：
@@ -303,7 +303,7 @@ migrate-workbuddy-login.bat help
 如果 WorkBuddy 使用了非默认配置目录，可以在菜单中选择：
 
 ```text
-[4] Install into a custom config directory
+[4] 导入到自定义配置目录
 ```
 
 然后输入包含 `auth` 子目录的配置目录，例如：
@@ -346,21 +346,14 @@ migrate-workbuddy-login.bat install "D:\Users\张三\.workbuddy"
 ## 脚本菜单说明
 
 ```text
-[1] Export login state from this PC (create backup)
-    导出当前电脑的登录状态
-
-[2] Install into WorkBuddy     (.workbuddy)
-    导入到 WorkBuddy
-
-[3] Install into WorkBuddy AI  (.workbuddy-ai)
-    导入到 WorkBuddy AI
-
-[4] Install into a custom config directory
-    导入到自定义配置目录
-
-[0] Exit
-    退出
+[1] 导出本机登录状态（创建备份）
+[2] 导入到 WorkBuddy     (.workbuddy)
+[3] 导入到 WorkBuddy AI  (.workbuddy-ai)
+[4] 导入到自定义配置目录
+[0] 退出
 ```
+
+> 批处理脚本以 GBK（代码页 936）编码保存并使用 CRLF 换行，请勿将其转存为 UTF-8，否则中文 Windows 的 `cmd.exe` 可能解析异常。
 
 ---
 

@@ -15,21 +15,21 @@ rem
 rem You should have received a copy of the GNU General Public License
 rem along with this program.  If not, see <https://www.gnu.org/licenses/>.
 setlocal EnableExtensions EnableDelayedExpansion
-title WorkBuddy Login Migration Tool
+title WorkBuddy 登录凭据迁移工具
 
 rem ============================================================
-rem  WorkBuddy login credential migration tool
+rem  WorkBuddy 登录凭据迁移工具
 rem
-rem  Usage:
-rem    Double-click and follow the menu
-rem    Or run:
+rem  使用方法：
+rem    双击运行并按菜单操作
+rem    或运行：
 rem      migrate-workbuddy-login.bat export
-rem      migrate-workbuddy-login.bat install [target config dir]
+rem      migrate-workbuddy-login.bat install [目标配置目录]
 rem
-rem  Notes:
-rem    - Export only copies login auth file, no device IDs
-rem    - Install stops target WorkBuddy processes first
-rem    - Existing target file is backed up as .bak
+rem  说明：
+rem    - 导出只复制登录凭据文件，不包含设备 ID
+rem    - 导入前会先结束目标 WorkBuddy 相关进程
+rem    - 目标原有登录文件会备份为 .bak
 rem ============================================================
 
 set "SCRIPT_DIR=%~dp0"
@@ -43,24 +43,24 @@ if /i "%~1"=="help"    goto :usage
 :menu
 cls
 echo ============================================================
-echo           WorkBuddy Login Migration Tool
+echo            WorkBuddy 登录凭据迁移工具
 echo ============================================================
 echo.
-echo   Backup dir: %BACKUP_DIR%
+echo   备份目录: %BACKUP_DIR%
 if exist "%BACKUP_AUTH%" (
-    echo   Status    : backup found, ready to install
+    echo   当前状态: 已找到备份，可以导入
 ) else (
-    echo   Status    : no backup found, export on source PC first
+    echo   当前状态: 未找到备份，请先在源电脑上导出
 )
 echo.
-echo   [1] Export login state from this PC (create backup)
-echo   [2] Install into WorkBuddy     (.workbuddy)
-echo   [3] Install into WorkBuddy AI  (.workbuddy-ai)
-echo   [4] Install into a custom config directory
-echo   [0] Exit
+echo   [1] 导出本机登录状态（创建备份）
+echo   [2] 导入到 WorkBuddy     (.workbuddy)
+echo   [3] 导入到 WorkBuddy AI  (.workbuddy-ai)
+echo   [4] 导入到自定义配置目录
+echo   [0] 退出
 echo.
 set "CHOICE="
-set /p "CHOICE=Select: "
+set /p "CHOICE=请选择: "
 if "%CHOICE%"=="1" goto :do_export
 if "%CHOICE%"=="2" (
     set "TARGET_DIR=%USERPROFILE%\.workbuddy"
@@ -75,17 +75,17 @@ if "%CHOICE%"=="3" (
 if "%CHOICE%"=="4" goto :ask_custom_dir
 if "%CHOICE%"=="0" goto :eof
 echo.
-echo Invalid choice.
+echo 无效的选择。
 pause
 goto :menu
 
 :ask_custom_dir
 echo.
-echo Enter target config dir (the folder containing auth), e.g. C:\Users\Bob\.workbuddy
+echo 请输入目标配置目录（包含 auth 文件夹的那个目录），例如 C:\Users\Bob\.workbuddy
 set "TARGET_DIR="
-set /p "TARGET_DIR=Target dir: "
+set /p "TARGET_DIR=目标目录: "
 if not defined TARGET_DIR (
-    echo No directory entered.
+    echo 未输入目录。
     pause
     goto :menu
 )
@@ -94,15 +94,15 @@ set "TARGET_KIND=custom"
 goto :do_install
 
 :usage
-echo Usage:
+echo 用法:
 echo   %~nx0 export
-echo   %~nx0 install [target config dir]
+echo   %~nx0 install [目标配置目录]
 echo.
-echo Default target dir: %%USERPROFILE%%\.workbuddy
+echo 默认目标目录: %%USERPROFILE%%\.workbuddy
 exit /b 0
 
 rem ============================================================
-rem Export
+rem 导出
 rem ============================================================
 :do_export
 echo.
@@ -110,9 +110,9 @@ set "SRC_DIR=%USERPROFILE%\.workbuddy"
 set "SRC_AUTH=%SRC_DIR%\auth\workbuddy-desktop.info"
 
 if not exist "%SRC_AUTH%" (
-    echo [ERROR] Source auth file not found:
-    echo         %SRC_AUTH%
-    echo         Make sure WorkBuddy is logged in on this PC.
+    echo [错误] 找不到源登录文件:
+    echo        %SRC_AUTH%
+    echo        请确认本机 WorkBuddy 已登录。
     pause
     exit /b 1
 )
@@ -120,19 +120,19 @@ if not exist "%SRC_AUTH%" (
 if not exist "%BACKUP_DIR%\auth" mkdir "%BACKUP_DIR%\auth" >nul 2>&1
 copy /Y "%SRC_AUTH%" "%BACKUP_AUTH%" >nul
 if errorlevel 1 (
-    echo [ERROR] Export failed, cannot write:
-    echo         %BACKUP_AUTH%
+    echo [错误] 导出失败，无法写入:
+    echo        %BACKUP_AUTH%
     pause
     exit /b 1
 )
 
 if exist "%SRC_DIR%\keyblob" copy /Y "%SRC_DIR%\keyblob" "%BACKUP_DIR%\keyblob" >nul 2>&1
 
-echo [OK] Exported login credential to:
-echo      %BACKUP_DIR%
+echo [成功] 登录凭据已导出到:
+echo        %BACKUP_DIR%
 echo.
-echo Next: copy this script folder (including workbuddy-login-backup)
-echo to the target PC, then run this script and choose Install.
+echo 下一步: 把这个脚本所在文件夹（连同 workbuddy-login-backup）
+echo 复制到目标电脑，然后运行本脚本并选择“导入”。
 if /i "%~1"=="export" exit /b 0
 pause
 goto :menu
@@ -147,19 +147,19 @@ if not "%~2"=="" (
 )
 
 rem ============================================================
-rem Install
+rem 导入
 rem ============================================================
 :do_install
 echo.
 if not exist "%BACKUP_AUTH%" (
-    echo [ERROR] Backup file not found:
-    echo         %BACKUP_AUTH%
-    echo         Run this script on the source PC and choose Export first.
+    echo [错误] 找不到备份文件:
+    echo        %BACKUP_AUTH%
+    echo        请先在源电脑上运行本脚本并选择“导出”。
     pause
     exit /b 1
 )
 if not defined TARGET_DIR (
-    echo [ERROR] Target config dir not specified.
+    echo [错误] 未指定目标配置目录。
     pause
     exit /b 1
 )
@@ -167,42 +167,42 @@ if not defined TARGET_DIR (
 set "TARGET_AUTH=%TARGET_DIR%\auth\workbuddy-desktop.info"
 set "TARGET_LOGOUT=%TARGET_DIR%\auth\workbuddy-desktop.info.logged-out"
 
-echo Target config dir: %TARGET_DIR%
+echo 目标配置目录: %TARGET_DIR%
 echo.
 
-echo [1/5] Stopping WorkBuddy processes...
+echo [1/5] 正在结束 WorkBuddy 进程...
 for %%P in (WorkBuddy.exe WorkBuddy-app.exe WorkBuddyUpdateService.exe "WorkBuddy AI.exe" workbuddy-editor-sdk-supervisor.exe) do (
     taskkill /F /IM %%P >nul 2>&1
 )
 timeout /t 1 /nobreak >nul
 
-echo [2/5] Backing up existing target login file...
+echo [2/5] 正在备份目标原有登录文件...
 if not exist "%TARGET_DIR%\auth" mkdir "%TARGET_DIR%\auth" >nul 2>&1
 if exist "%TARGET_AUTH%" (
     copy /Y "%TARGET_AUTH%" "%TARGET_AUTH%.bak" >nul
     if errorlevel 1 (
-        echo [ERROR] Cannot back up target file, check permissions:
-        echo         %TARGET_AUTH%
+        echo [错误] 无法备份目标文件，请检查权限:
+        echo        %TARGET_AUTH%
         pause
         exit /b 1
     )
-    echo       Backup saved as: %TARGET_AUTH%.bak
+    echo        备份已保存为: %TARGET_AUTH%.bak
 ) else (
-    echo       No existing login file, skip backup.
+    echo        没有原有登录文件，跳过备份。
 )
 
-echo [3/5] Writing new login credential...
+echo [3/5] 正在写入新的登录凭据...
 copy /Y "%BACKUP_AUTH%" "%TARGET_AUTH%" >nul
 if errorlevel 1 (
-    echo [ERROR] Write failed. Check permissions or make sure WorkBuddy is closed.
+    echo [错误] 写入失败，请检查权限或确认 WorkBuddy 已关闭。
     pause
     exit /b 1
 )
 
-echo [4/5] Removing logout marker...
+echo [4/5] 正在删除登出标记...
 if exist "%TARGET_LOGOUT%" del /F /Q "%TARGET_LOGOUT%" >nul 2>&1
 
-echo [5/5] Starting WorkBuddy...
+echo [5/5] 正在启动 WorkBuddy...
 set "STARTED=0"
 if /i "%TARGET_KIND%"=="workbuddy-ai" (
     if exist "%LOCALAPPDATA%\Programs\WorkBuddy AI\WorkBuddy AI.exe" (
@@ -216,15 +216,15 @@ if /i "%TARGET_KIND%"=="workbuddy-ai" (
     )
 )
 if "%STARTED%"=="0" (
-    echo       Program not found automatically. Start target WorkBuddy manually.
+    echo        未自动找到程序入口，请手动启动目标 WorkBuddy。
 )
 
 echo.
-echo [OK] Login credential installed:
-echo      %TARGET_AUTH%
+echo [成功] 登录凭据已导入:
+echo        %TARGET_AUTH%
 echo.
-echo Tip: If target version differs too much and asks to login again,
-echo      login normally once on target and retry.
+echo 提示: 如果目标版本差异较大仍要求登录，
+echo       请先在目标端正常登录一次再重试。
 if not "%~1"=="" exit /b 0
 pause
 goto :menu
