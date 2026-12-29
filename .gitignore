@@ -2,6 +2,12 @@
 workbuddy-login-backup/
 *.bak
 
+# Rust 构建与发布产物
+/target/
+/dist/
+*.zip
+workbuddy-decrypted.json
+
 # 临时/日志文件
 *.log
 *.tmp

@@ -364,6 +364,157 @@ migrate-workbuddy-login.bat install "D:\Users\张三\.workbuddy"
 
 ---
 
+## 进阶工具（Rust 引擎 + PowerShell 图形界面）
+
+除批处理脚本外，项目还提供一个用 Rust 编写的命令行引擎，以及一个可选的 PowerShell 图形界面。
+
+### 组件一览
+
+```text
+.
+├── migrate-workbuddy-login.bat      # 零依赖批处理脚本
+├── Cargo.toml / src/main.rs         # Rust 引擎（导出/导入/校验/解密/恢复）
+├── gui/WorkBuddy-Migrate-Gui.ps1    # PowerShell 图形界面
+└── scripts/
+    ├── build-release.ps1            # 构建发布产物（dist + zip + SHA256）
+    ├── install.ps1                  # 安装到当前用户并加入 PATH
+    └── publish.ps1                  # 发布到 GitHub Releases
+```
+
+### 1. Rust 引擎 `workbuddy-migrate`
+
+需要 [Rust 工具链](https://rustup.rs/) 构建：
+
+```bat
+cargo build --release
+cargo test
+```
+
+生成的程序位于 `target\release\workbuddy-migrate.exe`。
+
+#### 命令列表
+
+| 命令 | 说明 |
+| --- | --- |
+| `export` | 导出当前用户登录凭据到备份目录 |
+| `install [备份目录]` | 校验备份后导入目标 WorkBuddy；支持 `--kind`、`--target-dir`、`--no-launch` |
+| `restore` | 用 `.bak` 恢复目标原来的登录文件，可选 `--launch` |
+| `verify [备份路径]` | 校验登录文件结构和信封 `keyId`，可选解密校验令牌是否过期 |
+| `decrypt [备份路径]` | 解密登录字段，输出明文 JSON（敏感，注意保管） |
+
+#### 使用示例
+
+```bat
+rem 导出
+workbuddy-migrate export --out workbuddy-login-backup
+
+rem 导入到默认 WorkBuddy
+workbuddy-migrate install workbuddy-login-backup
+
+rem 导入到 WorkBuddy AI，且不自动启动
+workbuddy-migrate install workbuddy-login-backup --kind workbuddy-ai --no-launch
+
+rem 导入到自定义目录
+workbuddy-migrate install workbuddy-login-backup --target-dir "D:\Users\张三\.workbuddy" --kind custom
+
+rem 校验结构
+workbuddy-migrate verify workbuddy-login-backup
+
+rem 带密钥校验（显示令牌是否过期、导航字段）
+set WORKBUDDY_AT_REST_KEY=<at-rest 密钥 base64>
+workbuddy-migrate verify workbuddy-login-backup
+
+rem 解密到文件
+workbuddy-migrate decrypt workbuddy-login-backup --out workbuddy-decrypted.json
+
+rem 用 .bak 恢复目标登录文件
+workbuddy-migrate restore
+```
+
+#### 关于 `at-rest` 密钥
+
+- 密钥通过 `--key <base64>` 或环境变量 `WORKBUDDY_AT_REST_KEY` 传入
+- 程序使用密钥的 SHA-256 作为保护密钥，并取摘要前 16 位十六进制作为 `keyId`
+- 加密字段采用 AES-256-GCM，信封 AAD 遵循 WorkBuddy `WBEV1` 格式
+- 如果未提供密钥，`verify` 仍然可以校验文件结构、字段数量、`keyId` 和元数据中的过期时间
+
+#### 日志
+
+- 操作日志默认写入 `%TEMP%\workbuddy-migrate.log`
+- 可通过环境变量 `WORKBUDDY_MIGRATE_LOG` 指定日志文件位置
+
+### 2. PowerShell 图形界面
+
+需要 Windows PowerShell 5.1 或 PowerShell 7，且已构建 `workbuddy-migrate.exe`。
+
+启动方式：
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -File gui\WorkBuddy-Migrate-Gui.ps1
+```
+
+界面提供以下按钮：
+
+| 按钮 | 说明 |
+| --- | --- |
+| 1. Export current login | 导出当前登录凭据 |
+| 2. Install into WorkBuddy | 导入到 WorkBuddy |
+| 3. Install into WorkBuddy AI | 导入到 WorkBuddy AI |
+| 4. Install into custom dir... | 选择自定义配置目录 |
+| 5. Verify backup structure | 校验备份结构 |
+| 6. Verify + decrypt (needs key) | 使用输入框中的密钥校验并解密 |
+| 7. Decrypt to JSON file... | 解密并保存为 JSON 文件 |
+| 8. Restore WorkBuddy .bak | 用 `.bak` 恢复 |
+| Open backup folder | 打开备份目录 |
+| Clear log | 清空日志 |
+
+界面上方会显示引擎与备份目录路径，下方是实时日志输出区域。
+
+### 3. 自动构建与发布脚本
+
+#### 构建发布产物
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
+```
+
+执行内容：
+
+1. 运行 `cargo test`（可用 `-SkipTests` 跳过）
+2. 执行 `cargo build --release`
+3. 在 `dist\` 下汇总 `workbuddy-migrate.exe`、批处理脚本、GUI 脚本、README、LICENSE
+4. 生成 `dist\SHA256SUMS.txt`
+5. 打包 `workbuddy-login-migration-win-x64.zip`
+
+#### 安装到当前用户
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+# 需要顺便重新构建时加 -Build
+```
+
+脚本会：
+
+- 复制程序到 `%LOCALAPPDATA%\Programs\WorkBuddy-Login-Migrate`
+- 创建 `WorkBuddy-Migrate-GUI.cmd` 启动器
+- 将该目录加入当前用户 PATH
+
+#### 发布到 GitHub Releases
+
+需要先完成 `gh auth login`：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Tag v0.2.0
+```
+
+脚本会调用 `build-release.ps1`，然后：
+
+- 如果 Release 不存在：`gh release create`
+- 如果 Release 已存在：`gh release upload --clobber` 覆盖上传
+- 上传 `workbuddy-login-migration-win-x64.zip` 与 `SHA256SUMS.txt`
+
+---
+
 ## 开源许可证
 
 本项目采用 **GNU General Public License v3.0 或更高版本（GPL-3.0-or-later）** 开源。

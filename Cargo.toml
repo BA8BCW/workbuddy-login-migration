@@ -1,0 +1,20 @@
+[package]
+name = "workbuddy-migrate"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "WorkBuddy login credential migration, verification and decryption tool"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
