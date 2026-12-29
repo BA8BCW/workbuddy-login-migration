@@ -1,0 +1,7 @@
+# 登录凭据备份（绝不应提交）
+workbuddy-login-backup/
+*.bak
+
+# 临时/日志文件
+*.log
+*.tmp
