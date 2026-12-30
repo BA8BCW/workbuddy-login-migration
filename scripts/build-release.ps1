@@ -47,6 +47,10 @@ try {
     }
     Copy-Item (Join-Path $Root "README.md") $Dist
     Copy-Item (Join-Path $Root "LICENSE") $Dist
+    foreach ($doc in @("CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md")) {
+        $docPath = Join-Path $Root $doc
+        if (Test-Path $docPath) { Copy-Item $docPath $Dist }
+    }
 
     Write-Host "[4/4] Creating checksums and zip..."
     $sumLines = foreach ($name in @("workbuddy-migrate.exe", "workbuddy-gui.exe")) {

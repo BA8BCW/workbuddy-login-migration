@@ -357,9 +357,9 @@ migrate-workbuddy-login.bat install "D:\Users\张三\.workbuddy"
 
 ---
 
-## 进阶工具（Rust 引擎 + 原生 GUI exe + 多账号）
+## 进阶工具（Rust 引擎 + 原生 GUI exe + 多账号 + 本地 OpenAI / Anthropic 反代）
 
-除批处理脚本外，项目还提供一个用 Rust 编写的命令行引擎和一个独立的原生图形界面程序 `workbuddy-gui.exe`。两者都用 Rust 编译为单个 exe，启动快、无需 .NET / PowerShell / Python 等运行时。
+除批处理脚本外，项目还提供一个用 Rust 编写的命令行引擎、一个独立的原生图形界面程序 `workbuddy-gui.exe`，以及内置的本地反向代理（OpenAI / Anthropic 协议转换 + WorkBuddy 透传）。全部用 Rust 编译为单个 exe，启动快、无需 .NET / PowerShell / Python 等运行时。
 
 ### 组件一览
 
@@ -367,10 +367,18 @@ migrate-workbuddy-login.bat install "D:\Users\张三\.workbuddy"
 .
 ├── migrate-workbuddy-login.bat      # 零依赖批处理脚本
 ├── start-gui.cmd                    # 双击启动图形界面（优先启动 workbuddy-gui.exe）
-├── Cargo.toml / src/lib.rs          # 共享核心库（加密、迁移引擎、多账号存储）
+├── Cargo.toml / build.rs            # 构建配置、Windows 图标与版本资源
+├── assets/workbuddy.ico             # 程序图标
+├── src/lib.rs                       # 共享核心库（加密、迁移引擎、历史回滚、自动发现）
+├── src/accounts.rs                  # 多账号库、主密码加密、DPAPI、加密打包
+├── src/proxy.rs                     # 本地反代：OpenAI / Anthropic 协议转换 + WorkBuddy 透传
 ├── src/main.rs                      # Rust 命令行引擎 workbuddy-migrate
 ├── src/bin/gui.rs                   # 原生图形界面 workbuddy-gui（基于 egui/eframe）
+├── tests/proxy_integration.rs       # 反代端到端测试（模拟上游、多账号轮换、鉴权、重试）
+├── tests/proxy_cli.rs               # 反代命令行入口冒烟测试
 ├── gui/WorkBuddy-Migrate-Gui.ps1    # 旧版 PowerShell 图形界面（保留作回退）
+├── .github/workflows/ci.yml         # GitHub Actions：测试、构建、标签自动发布
+├── CHANGELOG.md / SECURITY.md / CONTRIBUTING.md
 └── scripts/
     ├── build-release.ps1            # 构建发布产物（dist + zip + SHA256）
     ├── install.ps1                  # 安装到当前用户并加入 PATH
@@ -396,14 +404,20 @@ cargo test
 | 命令 | 说明 |
 | --- | --- |
 | `export` | 导出当前用户登录凭据到备份目录 |
-| `install [备份目录]` | 校验备份后导入目标 WorkBuddy；支持 `--kind`、`--target-dir`、`--no-launch`、`--account`、`--accounts-dir` |
-| `restore` | 用 `.bak` 恢复目标原来的登录文件，可选 `--launch` |
-| `verify [备份路径]` | 校验登录文件结构和信封 `keyId`，可选解密校验令牌是否过期 |
-| `decrypt [备份路径]` | 解密登录字段，输出明文 JSON（敏感，注意保管） |
-| `accounts list` | 列出多账号库中保存的账号 |
-| `accounts export` | 把当前登录导出为多账号库中的一个账号 |
-| `accounts rename` | 重命名账号备注 |
-| `accounts remove` | 删除已保存账号 |
+| `install [备份目录]` | 校验备份后原子写入目标 WorkBuddy；支持 `--kind`、`--target-dir`、`--no-launch`、`--account`、`--accounts-dir`、`--vault-password` |
+| `restore` | 用 `.bak` 或历史备份恢复目标原来的登录文件；`--list` 列出全部历史，`--backup-file <路径>` 指定版本，`--launch` 恢复后启动 |
+| `verify [备份路径]` | 校验登录文件结构、`keyId` 兼容性和过期时间，可选解密校验令牌；`--json` 输出机器可读结果 |
+| `decrypt [备份路径]` | 解密登录字段，输出明文 JSON（敏感，注意保管）；写文件时自动收紧文件 ACL |
+| `accounts list` | 列出多账号库中保存的账号（`--json`、`--vault-password`） |
+| `accounts export` | 把当前登录导出为账号；自动记录客户端版本与 `keyId` 兼容性 |
+| `accounts import <路径>` | 把旧版 `workbuddy-login-backup` 目录或登录文件导入为账号 |
+| `accounts rename` / `accounts remove` / `accounts clear --yes` | 重命名 / 安全删除 / 清空账号库 |
+| `accounts init-vault --password <pw>` | 启用主密码保护（AES-256-GCM + PBKDF2 + DPAPI 自动解锁） |
+| `accounts change-password --new-password <pw>` | 修改主密码并重新加密全部账号 |
+| `accounts disable-vault` | 移除主密码保护，恢复为普通本地文件 |
+| `accounts pack-export --out <文件> --password <pw>` | 把整个账号库导出为加密打包文件，便于换电脑 |
+| `accounts pack-import --file <文件> --password <pw>` | 从加密打包文件导入账号 |
+| `proxy` | 启动本地反代：OpenAI / Anthropic 兼容接口、WorkBuddy 透传、多账号轮换（见下文） |
 | `gui` | 启动同级目录下的 `workbuddy-gui.exe` |
 
 #### 使用示例
@@ -480,6 +494,168 @@ workbuddy-migrate accounts remove "个人号"
 
 密码学说明：账号库只保存 WorkBuddy 原始加密后的登录文件，不会额外以明文存储令牌；`meta.json` 里的昵称、手机号只有在提供密钥时才会写入，否则尝试从 `account-snapshot.json` 读取昵称。
 
+#### 账号库主密码保护（保险库）
+
+未启用主密码时，账号库只是普通本地文件（依赖 Windows 账户目录权限）。可启用主密码保护：
+
+```bat
+rem 启用主密码（至少 4 个字符），现有账号会自动迁移为密文
+workbuddy-migrate accounts init-vault --password "your-master-password"
+
+rem 之后访问账号库需要提供主密码（命令行参数或环境变量均可）
+set WORKBUDDY_VAULT_PASSWORD=your-master-password
+workbuddy-migrate accounts list
+workbuddy-migrate install --account "主账号"
+
+rem 修改主密码 / 移除主密码保护
+workbuddy-migrate accounts change-password --new-password "new-password"
+workbuddy-migrate accounts disable-vault
+```
+
+启用后账号库目录变化：
+
+```text
+workbuddy-accounts/
+├── vault.json          # 盐值、迭代次数、密钥验证器（无法从中还原密码）
+├── vault.dpapi         # Windows DPAPI 保护的解锁密钥（同一 Windows 用户自动解锁）
+├── index.enc           # AES-256-GCM 加密的账号索引与元数据
+└── <账号ID>/
+    ├── auth.enc        # AES-256-GCM 加密的登录文件
+    └── keyblob.enc     # 可选
+```
+
+- 主密码通过 PBKDF2-HMAC-SHA256（120,000 次迭代、随机盐）派生 256 位密钥
+- 每个密文使用独立随机 nonce，AAD 绑定账号 ID，防止密文在账号间替换
+- 同一 Windows 用户下会通过 DPAPI 保存解锁密钥，GUI 可自动解锁；换电脑或换用户后需输入主密码
+- 支持 `WORKBUDDY_VAULT_PASSWORD` 环境变量，避免在主密码出现在命令历史中
+
+#### 换电脑：加密账号库打包
+
+```bat
+rem 导出整个账号库为带密码的加密打包文件（AES-256-GCM + PBKDF2）
+workbuddy-migrate accounts pack-export --out D:\workbuddy-accounts.wbpk --password "pack-password"
+
+rem 在另一台电脑导入（同名账号会被覆盖）
+workbuddy-migrate accounts pack-import --file D:\workbuddy-accounts.wbpk --password "pack-password"
+```
+
+#### 原子导入、多版本回滚与自动发现
+
+- 导入时先写同目录临时文件再原子替换，失败自动回滚到导入前内容（最多重试 10 次）
+- 每次导入前自动备份原有登录文件：
+  - `.bak`：最近一次的备份（兼容旧版 `restore`）
+  - `.bak.<UTC时间戳>`：历史版本，保留最近 10 份
+- 导入前会结束 WorkBuddy 相关进程并等待其真正退出；若仍无法结束会明确报错
+- 自动通过注册表卸载项和常见目录发现 WorkBuddy / WorkBuddy AI 的安装位置，并在导入日志中显示检测到的客户端版本
+
+```bat
+rem 查看可选的历史备份
+workbuddy-migrate restore --list
+
+rem 恢复最近一次备份
+workbuddy-migrate restore
+
+rem 恢复指定的历史备份
+workbuddy-migrate restore --backup-file "%USERPROFILE%\.workbuddy\auth\workbuddy-desktop.info.bak.20261229-160000"
+```
+
+#### 本地 OpenAI 兼容反向代理（给其他 AI 软件使用）
+
+内置反代可以把你的 WorkBuddy 登录态转换为标准 OpenAI 协议，供 Cherry Studio、ChatBox、Open WebUI、Continue、Cline 等支持“自定义 OpenAI 端点”的软件使用。
+
+> 原理：WorkBuddy 桌面端使用 `https://copilot.tencent.com/v2/chat/completions` 上游接口，只支持流式请求。本工具在本地启动一个 HTTP 服务，使用你的登录令牌代发请求；非流式客户端请求会由代理自动聚合 SSE 分片为标准 `chat.completion` 响应。
+>
+> 仅监听 `127.0.0.1`，请勿将端口暴露到公网。该功能依赖 WorkBuddy 当前上游接口，可能随客户端更新而变化；请遵守 WorkBuddy 用户协议，仅用于你自己的账号。
+
+命令行启动：
+
+```bat
+rem 使用当前 WorkBuddy 登录（需要 at-rest 密钥解析登录令牌）
+set WORKBUDDY_AT_REST_KEY=<at-rest 密钥 base64>
+workbuddy-migrate proxy
+
+rem 旧参数仍然兼容：等价于 --listen 127.0.0.1:8787
+workbuddy-migrate proxy --port 8787
+
+rem 使用账号库中保存的某个账号（账号库加密时附带主密码）
+workbuddy-migrate proxy --account "主账号" --vault-password "<主密码>"
+
+rem 在账号库全部已保存账号之间按请求轮询（加密账号库会自动解密到内存）
+workbuddy-migrate proxy --rotate --vault-password "<主密码>"
+
+rem 可选：要求客户端携带本地 API Key，并把未知模型名映射到指定默认模型
+workbuddy-migrate proxy --api-key "local-secret" --default-model deepseek-v4.1-flash
+
+rem 查看更多反代选项
+workbuddy-migrate proxy --help
+
+rem 查看可用模型 ID（不需要登录）
+workbuddy-migrate proxy --list-models
+```
+
+完整参数一览：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--listen <host:port>` | `127.0.0.1:8787`（或环境变量 `WORKBUDDY_PROXY_LISTEN`） | 监听地址 |
+| `--port` / `--host` | `8787` / `127.0.0.1` | 旧版参数，未指定 `--listen` 时生效 |
+| `--upstream <url>` | `https://copilot.tencent.com`（或 `WORKBUDDY_PROXY_UPSTREAM`） | 上游地址；协议翻译接口会自动在其后追加 `/v2/chat/completions`，若填写以 `/chat/completions` 结尾的完整地址则直接使用 |
+| `--account <id或备注>` | - | 使用指定已保存账号；与 `--rotate` 互斥 |
+| `--rotate` | 关 | 在所有已保存账号之间轮询 |
+| `--accounts-dir <dir>` | exe 同级 `workbuddy-accounts` | 账号库目录 |
+| `--vault-password <pw>` | 环境变量 `WORKBUDDY_VAULT_PASSWORD`，否则尝试 DPAPI 自动解锁 | 加密账号库主密码 |
+| `--config-dir <dir>` / `--kind workbuddy\|workbuddy-ai` | 默认配置目录 / `workbuddy` | 指定本机登录来源；`--config-dir` 不能与账号模式同时使用 |
+| `--key <base64>` | 环境变量 `WORKBUDDY_AT_REST_KEY` | at-rest 解密密钥 |
+| `--api-key <key>` | 无（或 `WORKBUDDY_PROXY_API_KEY`） | 本地访问密钥；客户端可用 `Authorization: Bearer`、`x-api-key`、`api-key` 或自定义头+前缀提交 |
+| `--api-key-header` / `--api-key-prefix` | `Authorization` / `Bearer ` | 自定义本地密钥的请求头与前缀 |
+| `--profile workbuddy\|generic` | `workbuddy` | 请求头配置档：`workbuddy` 附带官方客户端风格请求头，`generic` 只注入鉴权头（及可选 `X-User-Id`） |
+| `--region cn\|global` | `cn` | 影响默认 Origin/Referer 与域名请求头 |
+| `--auth-header` / `--auth-prefix` | `Authorization` / `Bearer ` | 上游接收访问令牌的请求头与前缀 |
+| `--header "Name: Value"` | - | 追加/覆盖上游请求头，可重复；优先级最高 |
+| `--timeout <秒>` | `900` | 上游响应读取超时 |
+| `--connect-timeout <秒>` | `15` | 上游连接超时 |
+| `--max-body-mb <MiB>` | `64` | 请求体上限，超限返回 413 |
+| `--no-cors` | 关 | 关闭 CORS 响应头与 OPTIONS 预检；默认开启 |
+| `--verbose` | 关 | 每个请求打印一行日志 |
+| `--default-model <id>` | `deepseek-v4.1-flash` | 未知模型名回退到的模型 |
+| `--list-models` | - | 只打印模型列表后退出 |
+
+凭据来源与自动刷新：
+
+- **本机登录**（默认）：每次请求前检查本机登录文件（`mtime`/大小），WorkBuddy 刷新令牌后自动重新解密，无需重启反代
+- **单个账号 / 轮询**：明文账号库直接读取账号登录文件，同样支持文件变化自动重载；加密账号库解锁后把令牌解密到内存使用（不写盘）
+- **上游 401 重试**：自动清理缓存并重载凭据后重试；轮询模式下会依次尝试下一个账号（最多 3 个账号，否则最多 2 次）
+- 访问令牌已过期时会在日志/界面中提示；反代不修改登录文件，刷新仍由 WorkBuddy 桌面端完成
+
+协议与接口：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /v1/models`、`GET /models` | 列出当前 WorkBuddy 产品配置中启用的模型（从 `~/.workbuddy/product-snapshots` 读取，失败时使用内置列表） |
+| `GET /v1/models/<id>` | 查询单个模型 |
+| `POST /v1/chat/completions` | OpenAI Chat Completions；`stream: true/false`、`tools`、多模态内容等字段转发上游 |
+| `POST /v1/messages`（及 `/messages`） | Anthropic Messages API；支持 `system`、`tools` / `tool_choice`、`tool_use` / `tool_result`、图片、`thinking`、流式 SSE 与 `stream: false` 聚合，错误使用 Anthropic 格式 |
+| `GET /__workbuddy/health` | 免鉴权健康检查（`status`/`service`/`version`/`protocols`） |
+| `GET /__workbuddy/status` | 运行状态：监听地址、上游、配置档、区域、轮询开关、账号摘要（`label`/`uid`/`keyId`/`expiresAt`/`accessExpired`/`loadedAt`，不含令牌）、请求计数；启用本地 API Key 时需鉴权 |
+| `GET /`、`GET /health`、`GET /v1` | 反代信息、OpenAI/Anthropic Base URL 与端点 |
+| 其他任意方法/路径（如 `/v2/...`） | 原样透传到上游：注入 WorkBuddy 登录令牌与官方风格请求头，回传上游状态码、响应头和流式响应体 |
+
+其他 AI 软件填写方式：
+
+| 软件类型 | Base URL | API Key | 说明 |
+| --- | --- | --- | --- |
+| OpenAI 兼容 | `http://127.0.0.1:8787/v1` | 启动时设置的本地 API Key（未设置可填任意非空值） | 聊天补全走 `/v1/chat/completions` |
+| Anthropic 兼容（Claude Code、Cline、Roo Code、Cherry Studio 等） | `http://127.0.0.1:8787` | 同上（同时支持 `x-api-key` 头） | 客户端会自动请求 `/v1/messages`；如软件要求 `/v1` 结尾，填 `http://127.0.0.1:8787` 后确认实际请求路径为 `/v1/messages` |
+
+说明：
+
+- 上游只接受流式，翻译接口始终以 `stream=true` 请求上游；客户端要求非流式时自动聚合正文、`reasoning_content`、工具调用参数和 `usage`（Anthropic 响应会转换回 `content` 块、`stop_reason` 与 `usage`）
+- 未知模型名（如客户端硬编码的 `gpt-4o`、`claude-sonnet-4-*`）会映射到 `--default-model`（默认 `deepseek-v4.1-flash`）；请求中指定的 `model` 仍会保留在响应里
+- 若上游返回 401，反代会自动重载凭据 / 切换轮询账号重试；仍失败时请打开一次 WorkBuddy 或重新导出账号
+- 默认只监听 `127.0.0.1`；如果监听非回环地址且未设置 `--api-key`，启动时会打印安全警告
+- 本地 API Key 只用于校验访问反代的客户端，不会被转发到上游；`/__workbuddy/status` 与日志不会泄漏令牌或本地密钥
+- 透传模式适合继续使用 WorkBuddy 原生 `/v2/...` 接口；翻译模式适合把 WorkBuddy 模型接入其他 AI 软件
+
 #### 关于 `at-rest` 密钥
 
 - 密钥通过 `--key <base64>` 或环境变量 `WORKBUDDY_AT_REST_KEY` 传入
@@ -500,6 +676,19 @@ workbuddy-migrate accounts remove "个人号"
 
 - 双击 `dist\workbuddy-gui.exe`（或项目根目录的 `start-gui.cmd`）
 - 或命令行运行 `workbuddy-migrate gui`
+
+#### v0.4 界面功能一览
+
+- **账号库主密码（保险库）**：可设置/修改/关闭主密码，启动时使用主密码解锁；Windows 下可勾选“用 Windows DPAPI 记住密钥”自动解锁；忘记主密码且无 DPAPI 时账号库无法恢复
+- **加密账号库打包**：在界面中把整个账号库导出为带密码的 `.wbpk` 文件，或从打包文件导入到当前账号库（同名账号覆盖）
+- **导入旧备份**：把旧版 `workbuddy-login-backup\` 目录（或其中的 `workbuddy-desktop.info` 文件）直接导入为账号
+- **历史备份与回滚**：列出登录文件的 `.bak` / `.bak.<UTC时间戳>` 历史版本，可一键恢复任意版本
+- **解密并打开（关闭后自动删除）**：把选中账号解密到临时目录并打开文件夹/JSON，关闭后自动安全删除临时明文；操作前显示风险提示
+- **安全清理**：删除账号时安全覆写后删除凭据文件；关闭加密保险库时可一并清理明文残留
+- **令牌过期提醒**：账号列表与状态栏显示令牌有效期状态，打开界面或启动反代时提示已过期的账号
+- **主题与语言**：主题支持跟随系统 / 浅色 / 深色；界面支持中文 / English 切换
+- **托盘常驻与快捷键**：关闭窗口默认最小化到托盘；托盘菜单可快速切换账号；全局快捷键 `Ctrl+Alt+W` 显示/隐藏窗口；单实例运行（重复启动会激活已有窗口）
+- **完整本地反代面板**：监听主机/端口、上游地址、请求头配置档（WorkBuddy / Generic）、区域（CN / Global）、轮询全部已保存账号、本地 API Key、默认模型、CORS、请求日志、高级选项（上游鉴权头/前缀、额外请求头、读取/连接超时、请求体上限）；一键复制 OpenAI Base URL 与 Anthropic Base，随时刷新 `/__workbuddy/status` 查看账号与请求统计
 
 #### 多账号登录功能
 
@@ -542,7 +731,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 1. 运行 `cargo test`（可用 `-SkipTests` 跳过）
 2. 执行 `cargo build --release`
-3. 在 `dist\` 下汇总 `workbuddy-migrate.exe`、`workbuddy-gui.exe`、批处理脚本、`start-gui.cmd`、回退 GUI 脚本、README、LICENSE
+3. 在 `dist\` 下汇总 `workbuddy-migrate.exe`、`workbuddy-gui.exe`、批处理脚本、`start-gui.cmd`、回退 GUI 脚本、README、LICENSE、CHANGELOG、SECURITY、CONTRIBUTING
 4. 生成 `dist\SHA256SUMS.txt`（包含两个 exe 的 SHA-256）
 5. 打包 `workbuddy-login-migration-win-x64.zip`
 
@@ -564,7 +753,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 需要先完成 `gh auth login`：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Tag v0.3.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Tag v0.4.0
 ```
 
 脚本会调用 `build-release.ps1`，然后：

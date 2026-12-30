@@ -325,9 +325,7 @@ pub fn env_key() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-// ============================================================
-// Migration engine
-// ============================================================
+use std::process::Stdio;
 
 pub fn export_credential(src_dir: &Path, out_dir: &Path) -> Result<PathBuf> {
     let src_auth = src_dir.join(AUTH_REL);
@@ -352,6 +350,117 @@ pub fn export_credential(src_dir: &Path, out_dir: &Path) -> Result<PathBuf> {
     log_line(&format!("exported {} -> {}", src_auth.display(), out_auth.display()))?;
     Ok(out_auth)
 }
+pub fn is_known_key_id(kid: &str) -> bool {
+    // Current known production keyId. Future WorkBuddy versions may rotate this.
+    kid == "9127dea1b44020a7"
+}
+
+pub fn discover_workbuddy_exe(kind: &str) -> Option<PathBuf> {
+    let kind = kind.to_ascii_lowercase();
+    let is_ai = kind == "workbuddy-ai" || kind == "ai";
+    if kind == "custom" {
+        return None;
+    }
+    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let programs = local.join("Programs");
+    let mut candidates: Vec<PathBuf> = if is_ai {
+        vec![
+            programs.join("WorkBuddy AI").join("WorkBuddy AI.exe"),
+            programs.join("WorkBuddyAI").join("WorkBuddy AI.exe"),
+            programs.join("WorkBuddyAI").join("WorkBuddyAI.exe"),
+            programs.join("WorkBuddy").join("WorkBuddy.exe"),
+        ]
+    } else {
+        vec![
+            programs.join("WorkBuddy").join("WorkBuddy.exe"),
+            programs.join("WorkBuddyAI").join("WorkBuddy.exe"),
+            programs.join("WorkBuddy").join("WorkBuddy-app.exe"),
+        ]
+    };
+    for p in &programs.clone() {
+        let _ = p;
+    }
+
+    // Registry uninstall entries (HKCU / HKLM) may report the real install location.
+    #[cfg(windows)]
+    {
+        for root in [
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ] {
+            let output = Command::new("reg")
+                .args(["query", root, "/s", "/f", "WorkBuddy"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output();
+            if let Ok(out) = output {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let line = line.trim();
+                    if let Some((_, value)) = line.split_once("REG_SZ") {
+                        let value = value.trim().trim_matches('"');
+                        if let Some(exe) = value.strip_suffix(",0") {
+                            let p = PathBuf::from(exe);
+                            if p.is_file() {
+                                candidates.insert(0, p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn file_version(exe: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "(Get-Item -LiteralPath '{}').VersionInfo.ProductVersion",
+            exe.display().to_string().replace('\'', "''")
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+pub fn running_workbuddy_processes() -> Vec<&'static str> {
+    let mut running = Vec::new();
+    #[cfg(windows)]
+    {
+        for proc_name in PROTECTED_PROCESSES {
+            let out = Command::new("tasklist")
+                .args(["/FI", &format!("IMAGENAME eq {proc_name}"), "/NH"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output();
+            if let Ok(out) = out {
+                let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if text.contains(&proc_name.to_ascii_lowercase()) {
+                    running.push(*proc_name);
+                }
+            }
+        }
+    }
+    running
+}
 
 pub fn kill_workbuddy_processes() {
     #[cfg(windows)]
@@ -359,9 +468,16 @@ pub fn kill_workbuddy_processes() {
         for proc_name in PROTECTED_PROCESSES {
             let _ = Command::new("taskkill")
                 .args(["/F", "/IM", proc_name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
+        }
+        // Wait until the processes have actually exited so the file is no longer locked.
+        for _ in 0..20 {
+            if running_workbuddy_processes().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
 }
@@ -369,17 +485,10 @@ pub fn kill_workbuddy_processes() {
 pub fn launch_for_kind(kind: &str) -> bool {
     #[cfg(windows)]
     {
-        let Ok(local) = env::var("LOCALAPPDATA") else {
-            return false;
-        };
-        let base = PathBuf::from(local).join("Programs");
-        let exe = match kind.to_ascii_lowercase().as_str() {
-            "workbuddy-ai" | "ai" => base.join("WorkBuddy AI").join("WorkBuddy AI.exe"),
-            "custom" => return false,
-            _ => base.join("WorkBuddy").join("WorkBuddy.exe"),
-        };
-        if exe.is_file() && Command::new(&exe).spawn().is_ok() {
-            return true;
+        if let Some(exe) = discover_workbuddy_exe(kind) {
+            if Command::new(&exe).spawn().is_ok() {
+                return true;
+            }
         }
         false
     }
@@ -390,6 +499,84 @@ pub fn launch_for_kind(kind: &str) -> bool {
     }
 }
 
+/// Backup file path for the previous login, including a timestamped history copy.
+pub fn backup_timestamped(target_auth: &Path) -> Result<PathBuf> {
+    let stamp = accounts::format_timestamp(now_ms() as u64);
+    let mut p = target_auth.as_os_str().to_os_string();
+    p.push(format!(".bak.{stamp}"));
+    Ok(PathBuf::from(p))
+}
+
+/// List all available backups for a target, newest first: (`path`, `is_legacy_bak`).
+pub fn list_backups(target_dir: &Path) -> Vec<PathBuf> {
+    let target_auth = target_dir.join(AUTH_REL);
+    let legacy = with_suffix(&target_auth, ".bak");
+    let mut out = Vec::new();
+    if legacy.is_file() {
+        out.push(legacy);
+    }
+    let parent = target_auth.parent();
+    let Some(parent) = parent else { return out };
+    let prefix = format!(
+        "{}.bak.",
+        target_auth
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    );
+    let mut history: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) {
+                let path = entry.path();
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                history.push((modified, path));
+            }
+        }
+    }
+    history.sort_by(|a, b| b.0.cmp(&a.0));
+    out.extend(history.into_iter().map(|(_, p)| p));
+    out
+}
+
+/// Copy an existing target auth file into both `.bak` (legacy) and a timestamped history file.
+/// Returns the timestamped backup path if a backup was created.
+fn backup_target(target_auth: &Path, log: &mut impl FnMut(&str)) -> Result<Option<PathBuf>> {
+    if !target_auth.is_file() {
+        return Ok(None);
+    }
+    let legacy = with_suffix(target_auth, ".bak");
+    fs::copy(target_auth, &legacy)
+        .with_context(|| format!("failed to back up {}", target_auth.display()))?;
+    let mut history_path = backup_timestamped(target_auth)?;
+    let mut n = 1;
+    while history_path.exists() {
+        let mut s = history_path.as_os_str().to_os_string();
+        s.push(format!("-{n}"));
+        history_path = PathBuf::from(s);
+        n += 1;
+    }
+    fs::copy(target_auth, &history_path)
+        .with_context(|| format!("failed to back up history {}", history_path.display()))?;
+    log(&format!("      Backup saved as: {}", legacy.display()));
+    log(&format!("      History copy: {}", history_path.display()));
+    // Prune old history beyond 10 entries.
+    let keep = 10usize;
+    let all = list_backups(target_auth.parent().and_then(|p| p.parent()).unwrap_or(Path::new(".")));
+    let historical: Vec<PathBuf> = all
+        .into_iter()
+        .filter(|p| p != &legacy)
+        .collect();
+    for old in historical.into_iter().skip(keep) {
+        let _ = fs::remove_file(old);
+    }
+    Ok(Some(history_path))
+}
+
 pub fn install_credential(
     backup_path: &Path,
     target_dir: &Path,
@@ -398,35 +585,73 @@ pub fn install_credential(
     mut log: impl FnMut(&str),
 ) -> Result<PathBuf> {
     let backup_auth = resolve_auth_path(backup_path)?;
-    let backup_value = read_json(&backup_auth)?;
+    let backup_bytes = fs::read(&backup_auth)
+        .with_context(|| format!("failed to read {}", backup_auth.display()))?;
+    let backup_value: Value =
+        serde_json::from_slice(&backup_bytes).context("backup auth file is not valid JSON")?;
     let meta = inspect_auth(&backup_value)?;
     log(&format!(
         "[OK] Backup verified: fields={}, keyId={}",
         meta.field_count,
         meta.key_id.as_deref().unwrap_or("?")
     ));
+    if let Some(kid) = meta.key_id.as_deref() {
+        if !is_known_key_id(kid) {
+            log(&format!(
+                "[WARN] Unknown envelope keyId {kid}; WorkBuddy may not accept this credential."
+            ));
+        }
+    }
 
     let target_auth = target_dir.join(AUTH_REL);
     log(&format!("Target config dir: {}", target_dir.display()));
-    log("[1/5] Stopping WorkBuddy processes...");
+    if let Some(exe) = discover_workbuddy_exe(kind) {
+        let version = file_version(&exe).unwrap_or_else(|| "?".to_string());
+        log(&format!(
+            "      Detected client: {} (version {version})",
+            exe.display()
+        ));
+    } else if kind != "custom" {
+        log("      Client executable not found automatically.");
+    }
+    let running = running_workbuddy_processes();
+    if !running.is_empty() {
+        log(&format!(
+            "[1/5] Stopping WorkBuddy processes: {}",
+            running.join(", ")
+        ));
+    } else {
+        log("[1/5] No running WorkBuddy processes.");
+    }
     kill_workbuddy_processes();
+    let still = running_workbuddy_processes();
+    if !still.is_empty() {
+        bail!("无法结束进程 {}，请手动退出 WorkBuddy 后重试", still.join(", "));
+    }
 
     log("[2/5] Backing up existing target login file...");
     if let Some(parent) = target_auth.parent() {
         fs::create_dir_all(parent)?;
     }
-    if target_auth.is_file() {
-        let bak = with_suffix(&target_auth, ".bak");
-        fs::copy(&target_auth, &bak)
-            .with_context(|| format!("failed to back up {}", target_auth.display()))?;
-        log(&format!("      Backup saved as: {}", bak.display()));
+    let previous_bytes = if target_auth.is_file() {
+        fs::read(&target_auth).ok()
     } else {
+        None
+    };
+    let history = backup_target(&target_auth, &mut log)?;
+    if history.is_none() {
         log("      No existing login file, skip backup.");
     }
 
-    log("[3/5] Writing new login credential...");
-    fs::copy(&backup_auth, &target_auth)
-        .with_context(|| format!("failed to write {}", target_auth.display()))?;
+    log("[3/5] Writing new login credential (atomic)...");
+    if let Err(err) = accounts::write_file_atomic(&target_auth, &backup_bytes, 10) {
+        // Roll back to the previous content on failure.
+        if let Some(prev) = previous_bytes {
+            let _ = accounts::write_file_atomic(&target_auth, &prev, 5);
+            log("      Rolled back to previous login file after write failure.");
+        }
+        return Err(err);
+    }
 
     log("[4/5] Removing logout marker...");
     let logout = format!("{}{}", target_auth.display(), LOGOUT_SUFFIX);
@@ -447,20 +672,25 @@ pub fn install_credential(
     Ok(target_auth)
 }
 
-pub fn restore_credential(
+/// Restore the previous auth file, optionally from a specific history backup.
+pub fn restore_credential_from(
     target_dir: &Path,
     kind: &str,
+    backup_file: Option<&Path>,
     launch: bool,
     mut log: impl FnMut(&str),
 ) -> Result<PathBuf> {
     let target_auth = target_dir.join(AUTH_REL);
-    let bak = with_suffix(&target_auth, ".bak");
+    let bak = match backup_file {
+        Some(p) => p.to_path_buf(),
+        None => with_suffix(&target_auth, ".bak"),
+    };
     if !bak.is_file() {
         bail!("backup file not found: {}", bak.display());
     }
+    let restore_bytes = fs::read(&bak)?;
     kill_workbuddy_processes();
-    fs::copy(&bak, &target_auth)
-        .with_context(|| format!("failed to restore {}", target_auth.display()))?;
+    accounts::write_file_atomic(&target_auth, &restore_bytes, 10)?;
     let logout = format!("{}{}", target_auth.display(), LOGOUT_SUFFIX);
     let _ = fs::remove_file(logout);
     log_line(&format!("restored {} -> {}", bak.display(), target_auth.display()))?;
@@ -471,6 +701,14 @@ pub fn restore_credential(
     Ok(target_auth)
 }
 
+pub fn restore_credential(
+    target_dir: &Path,
+    kind: &str,
+    launch: bool,
+    log: impl FnMut(&str),
+) -> Result<PathBuf> {
+    restore_credential_from(target_dir, kind, None, launch, log)
+}
 /// Decrypt an auth file and return the plaintext JSON value.
 pub fn decrypt_auth_file(path: &Path, key_b64: &str) -> Result<Value> {
     let auth_path = resolve_auth_path(path)?;
@@ -480,302 +718,11 @@ pub fn decrypt_auth_file(path: &Path, key_b64: &str) -> Result<Value> {
     Ok(value)
 }
 
-// ============================================================
-// Multi-account store
-// ============================================================
+pub mod accounts;
+pub use accounts::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountMeta {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub uid: Option<String>,
-    #[serde(default)]
-    pub nickname: Option<String>,
-    #[serde(default)]
-    pub phone: Option<String>,
-    #[serde(default)]
-    pub exported_at: u64,
-    #[serde(default)]
-    pub key_id: Option<String>,
-    #[serde(default)]
-    pub expires_at: Option<u64>,
-    #[serde(default)]
-    pub refresh_expires_at: Option<u64>,
-    #[serde(default)]
-    pub field_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountsIndex {
-    #[serde(default)]
-    pub accounts: Vec<AccountMeta>,
-}
-
-pub fn default_accounts_dir() -> PathBuf {
-    if let Some(p) = env::var_os("WORKBUDDY_ACCOUNTS_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("workbuddy-accounts");
-        }
-    }
-    PathBuf::from("workbuddy-accounts")
-}
-
-fn index_path(accounts_dir: &Path) -> PathBuf {
-    accounts_dir.join("index.json")
-}
-
-fn meta_path(accounts_dir: &Path, id: &str) -> PathBuf {
-    accounts_dir.join(id).join("meta.json")
-}
-
-pub fn account_auth_path(accounts_dir: &Path, id: &str) -> PathBuf {
-    accounts_dir.join(id).join(AUTH_REL)
-}
-
-pub fn account_backup_dir(accounts_dir: &Path, id: &str) -> PathBuf {
-    accounts_dir.join(id)
-}
-
-pub fn load_accounts(accounts_dir: &Path) -> AccountsIndex {
-    if let Ok(text) = fs::read_to_string(index_path(accounts_dir)) {
-        if let Ok(idx) = serde_json::from_str::<AccountsIndex>(&text) {
-            return idx;
-        }
-    }
-    // Rebuild from per-account meta.json files if index is missing/corrupt.
-    let mut accounts = Vec::new();
-    if let Ok(entries) = fs::read_dir(accounts_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path().join("meta.json");
-            if let Ok(text) = fs::read_to_string(&path) {
-                if let Ok(meta) = serde_json::from_str::<AccountMeta>(&text) {
-                    accounts.push(meta);
-                }
-            }
-        }
-    }
-    accounts.sort_by_key(|a| std::cmp::Reverse(a.exported_at));
-    AccountsIndex { accounts }
-}
-
-fn save_accounts(accounts_dir: &Path, index: &AccountsIndex) -> Result<()> {
-    fs::create_dir_all(accounts_dir)?;
-    let text = serde_json::to_string_pretty(index)?;
-    fs::write(index_path(accounts_dir), text)?;
-    Ok(())
-}
-
-pub fn list_accounts(accounts_dir: &Path) -> Vec<AccountMeta> {
-    let mut accounts = load_accounts(accounts_dir).accounts;
-    accounts.sort_by_key(|a| std::cmp::Reverse(a.exported_at));
-    accounts
-}
-
-pub fn find_account(accounts_dir: &Path, id_or_label: &str) -> Option<AccountMeta> {
-    let accounts = list_accounts(accounts_dir);
-    accounts
-        .iter()
-        .find(|a| a.id == id_or_label)
-        .or_else(|| {
-            accounts
-                .iter()
-                .find(|a| a.label.eq_ignore_ascii_case(id_or_label))
-        })
-        .cloned()
-}
-
-fn slug_from_label(label: &str) -> String {
-    let mut slug = String::new();
-    for ch in label.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !slug.ends_with('-') {
-            slug.push('-');
-        }
-    }
-    let slug: String = slug.trim_matches('-').chars().take(24).collect();
-    if slug.is_empty() {
-        "account".to_string()
-    } else {
-        slug
-    }
-}
-
-fn make_account_id(label: &str, existing: &[AccountMeta]) -> String {
-    let slug = slug_from_label(label);
-    let base = format!("{}-{:x}", slug, (now_ms() as u64) & 0xffff_ffff);
-    let mut id = base.clone();
-    let mut n = 1;
-    while existing.iter().any(|a| a.id == id) {
-        id = format!("{base}-{n}");
-        n += 1;
-    }
-    id
-}
-
-fn read_snapshot_nickname(config_dir: &Path, uid: Option<&str>) -> Option<String> {
-    let snapshot = config_dir.join("storage/skeleton/account-snapshot.json");
-    let value = read_json(&snapshot).ok()?;
-    if let Some(uid) = uid {
-        let snap_uid = value.pointer("/primary/uid").and_then(Value::as_str);
-        if snap_uid.is_some() && snap_uid != Some(uid) {
-            return None;
-        }
-    }
-    value
-        .pointer("/primary/nickname")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// Export the current login state into the multi-account store.
-/// If an account with the same label exists, it is overwritten.
-pub fn export_account(
-    config_dir: &Path,
-    accounts_dir: &Path,
-    label: &str,
-    key_b64: Option<&str>,
-) -> Result<AccountMeta> {
-    let label = label.trim();
-    if label.is_empty() {
-        bail!("账号备注不能为空");
-    }
-    let src_auth = config_dir.join(AUTH_REL);
-    if !src_auth.is_file() {
-        bail!(
-            "找不到源登录文件: {}\n请确认本机 WorkBuddy 已登录。",
-            src_auth.display()
-        );
-    }
-    let value = read_json(&src_auth)?;
-    let info = inspect_auth(&value)?;
-
-    let mut nickname = read_snapshot_nickname(config_dir, info.uid.as_deref());
-    let mut phone: Option<String> = None;
-    if let Some(key_arg) = key_b64.filter(|s| !s.trim().is_empty()) {
-        if let Ok((key, kid)) = parse_at_rest_key(key_arg) {
-            if info.key_id.as_deref() == Some(kid.as_str()) {
-                let mut decrypted = value.clone();
-                if decrypt_value(&mut decrypted, &key, &kid).is_ok() {
-                    if let Some(n) = decrypted
-                        .pointer("/account/nickname")
-                        .and_then(Value::as_str)
-                    {
-                        if !n.is_empty() {
-                            nickname = Some(n.to_string());
-                        }
-                    }
-                    phone = decrypted
-                        .pointer("/account/phoneNumber")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                }
-            }
-        }
-    }
-
-    let mut index = load_accounts(accounts_dir);
-    let existing = index
-        .accounts
-        .iter()
-        .find(|a| a.label.eq_ignore_ascii_case(label))
-        .cloned();
-    let id = match &existing {
-        Some(a) => a.id.clone(),
-        None => make_account_id(label, &index.accounts),
-    };
-
-    let dest_dir = accounts_dir.join(&id);
-    let dest_auth = dest_dir.join(AUTH_REL);
-    if let Some(parent) = dest_auth.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(&src_auth, &dest_auth)
-        .with_context(|| format!("failed to copy {} to {}", src_auth.display(), dest_auth.display()))?;
-    let src_keyblob = config_dir.join("keyblob");
-    if src_keyblob.is_file() {
-        let _ = fs::copy(&src_keyblob, dest_dir.join("keyblob"));
-    }
-
-    let meta = AccountMeta {
-        id: id.clone(),
-        label: label.to_string(),
-        uid: info.uid.clone(),
-        nickname,
-        phone,
-        exported_at: now_ms() as u64,
-        key_id: info.key_id.clone(),
-        expires_at: info.expires_at_ms,
-        refresh_expires_at: info.refresh_expires_at_ms,
-        field_count: info.field_count,
-    };
-    fs::write(meta_path(accounts_dir, &id), serde_json::to_string_pretty(&meta)?)?;
-
-    if let Some(pos) = index.accounts.iter().position(|a| a.id == id) {
-        index.accounts[pos] = meta.clone();
-    } else {
-        index.accounts.push(meta.clone());
-    }
-    save_accounts(accounts_dir, &index)?;
-    log_line(&format!(
-        "account exported: id={} label={} uid={}",
-        id,
-        label,
-        meta.uid.as_deref().unwrap_or("?")
-    ))?;
-    Ok(meta)
-}
-
-pub fn remove_account(accounts_dir: &Path, id_or_label: &str) -> Result<AccountMeta> {
-    let mut index = load_accounts(accounts_dir);
-    let Some(meta) = find_account(accounts_dir, id_or_label) else {
-        bail!("未找到账号: {id_or_label}");
-    };
-    let dir = accounts_dir.join(&meta.id);
-    if dir.is_dir() {
-        fs::remove_dir_all(&dir)
-            .with_context(|| format!("failed to remove {}", dir.display()))?;
-    }
-    index.accounts.retain(|a| a.id != meta.id);
-    save_accounts(accounts_dir, &index)?;
-    log_line(&format!("account removed: id={} label={}", meta.id, meta.label))?;
-    Ok(meta)
-}
-
-pub fn rename_account(accounts_dir: &Path, id_or_label: &str, new_label: &str) -> Result<AccountMeta> {
-    let new_label = new_label.trim();
-    if new_label.is_empty() {
-        bail!("账号备注不能为空");
-    }
-    let mut index = load_accounts(accounts_dir);
-    let Some(mut meta) = find_account(accounts_dir, id_or_label) else {
-        bail!("未找到账号: {id_or_label}");
-    };
-    if index
-        .accounts
-        .iter()
-        .any(|a| a.id != meta.id && a.label.eq_ignore_ascii_case(new_label))
-    {
-        bail!("已存在同名账号: {new_label}");
-    }
-    meta.label = new_label.to_string();
-    fs::write(meta_path(accounts_dir, &meta.id), serde_json::to_string_pretty(&meta)?)?;
-    if let Some(pos) = index.accounts.iter().position(|a| a.id == meta.id) {
-        index.accounts[pos] = meta.clone();
-    }
-    save_accounts(accounts_dir, &index)?;
-    Ok(meta)
-}
+pub mod proxy;
+pub use proxy::*;
 
 // ============================================================
 // JWT helpers
@@ -814,33 +761,5 @@ mod tests {
         let aad = build_aad("9127dea1b44020a7", 1, false);
         assert!(aad.starts_with(b"WB-AAD\0\x01"));
         assert!(aad.ends_with(&[2, 0, 0]));
-    }
-
-    #[test]
-    fn account_store_add_rename_remove() {
-        let dir = env::temp_dir().join(format!("wb-acct-test-{}", now_ms()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        // Build a tiny fake store entry by hand.
-        let id = "demo-1";
-        let acct = dir.join(id);
-        fs::create_dir_all(acct.join("auth")).unwrap();
-        fs::write(acct.join("auth/workbuddy-desktop.info"), "{}").unwrap();
-        let meta = AccountMeta {
-            id: id.to_string(),
-            label: "测试账号".to_string(),
-            uid: Some("uid-1".to_string()),
-            exported_at: 1,
-            ..Default::default()
-        };
-        fs::write(acct.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
-        save_accounts(&dir, &AccountsIndex { accounts: vec![meta.clone()] }).unwrap();
-        assert_eq!(list_accounts(&dir).len(), 1);
-        assert_eq!(find_account(&dir, "测试账号").unwrap().id, id);
-        let renamed = rename_account(&dir, id, "新名字").unwrap();
-        assert_eq!(renamed.label, "新名字");
-        remove_account(&dir, "新名字").unwrap();
-        assert!(list_accounts(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 }
