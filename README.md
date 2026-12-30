@@ -622,10 +622,12 @@ workbuddy-migrate proxy --list-models
 
 凭据来源与自动刷新：
 
-- **本机登录**（默认）：每次请求前检查本机登录文件（`mtime`/大小），WorkBuddy 刷新令牌后自动重新解密，无需重启反代
-- **单个账号 / 轮询**：明文账号库直接读取账号登录文件，同样支持文件变化自动重载；加密账号库解锁后把令牌解密到内存使用（不写盘）
-- **上游 401 重试**：自动清理缓存并重载凭据后重试；轮询模式下会依次尝试下一个账号（最多 3 个账号，否则最多 2 次）
-- 访问令牌已过期时会在日志/界面中提示；反代不修改登录文件，刷新仍由 WorkBuddy 桌面端完成
+- **无需保持 WorkBuddy 桌面端运行**：访问令牌临近过期（提前 5 分钟）或上游返回 401 时，反代直接调用 WorkBuddy 令牌刷新接口（`POST https://<auth.domain>/v2/plugin/auth/token/refresh`），获取新的 Access Token / Refresh Token 并重试请求
+- **本机登录**（默认）：每次请求前检查本机登录文件（`mtime`/大小），WorkBuddy 刷新令牌后自动重新解密；反代自行刷新后，会把新令牌用当前 at-rest 密钥重新加密并原子写回登录文件（写回前检测文件是否被 WorkBuddy 同时修改，避免覆盖更新的令牌），因此不会破坏桌面端登录状态
+- **单个账号 / 轮询**：明文账号库同样读取账号登录文件并支持自动刷新写回；加密账号库解锁后在内存中刷新令牌，并把刷新后的令牌重新加密写回账号库（同步更新账号索引中的过期时间），重启后仍然有效
+- **并发与失败保护**：同一时刻只执行一次刷新；刷新失败后 15 秒内不会重复请求刷新接口；刷新后的令牌不会出现在日志、状态接口或客户端响应中
+- **上游 401 重试**：先检查登录文件是否已被外部刷新，再自动刷新令牌重试；轮询模式下会依次尝试下一个账号（最多 3 个账号，否则最多 2 次）
+- 若没有 Refresh Token 或 Refresh Token 已过期/失效，反代会给出重新登录 WorkBuddy 的提示；透传响应的 401 会带 `X-WorkBuddy-Proxy-Notice` 头，翻译接口会在错误信息中附带提示
 
 协议与接口：
 
@@ -636,7 +638,7 @@ workbuddy-migrate proxy --list-models
 | `POST /v1/chat/completions` | OpenAI Chat Completions；`stream: true/false`、`tools`、多模态内容等字段转发上游 |
 | `POST /v1/messages`（及 `/messages`） | Anthropic Messages API；支持 `system`、`tools` / `tool_choice`、`tool_use` / `tool_result`、图片、`thinking`、流式 SSE 与 `stream: false` 聚合，错误使用 Anthropic 格式 |
 | `GET /__workbuddy/health` | 免鉴权健康检查（`status`/`service`/`version`/`protocols`） |
-| `GET /__workbuddy/status` | 运行状态：监听地址、上游、配置档、区域、轮询开关、账号摘要（`label`/`uid`/`keyId`/`expiresAt`/`accessExpired`/`loadedAt`，不含令牌）、请求计数；启用本地 API Key 时需鉴权 |
+| `GET /__workbuddy/status` | 运行状态：监听地址、上游、配置档、区域、轮询开关、账号摘要（`label`/`uid`/`keyId`/`expiresAt`/`accessExpired`/`refreshable`/`refreshExpiresAt`/`refreshExpired`/`loadedAt`，不含令牌）、请求计数；启用本地 API Key 时需鉴权 |
 | `GET /`、`GET /health`、`GET /v1` | 反代信息、OpenAI/Anthropic Base URL 与端点 |
 | 其他任意方法/路径（如 `/v2/...`） | 原样透传到上游：注入 WorkBuddy 登录令牌与官方风格请求头，回传上游状态码、响应头和流式响应体 |
 
@@ -651,7 +653,7 @@ workbuddy-migrate proxy --list-models
 
 - 上游只接受流式，翻译接口始终以 `stream=true` 请求上游；客户端要求非流式时自动聚合正文、`reasoning_content`、工具调用参数和 `usage`（Anthropic 响应会转换回 `content` 块、`stop_reason` 与 `usage`）
 - 未知模型名（如客户端硬编码的 `gpt-4o`、`claude-sonnet-4-*`）会映射到 `--default-model`（默认 `deepseek-v4.1-flash`）；请求中指定的 `model` 仍会保留在响应里
-- 若上游返回 401，反代会自动重载凭据 / 切换轮询账号重试；仍失败时请打开一次 WorkBuddy 或重新导出账号
+- 若上游返回 401，反代会先检查外部更新的凭据，再自动刷新令牌后重试（轮询模式下继续切换下一个账号）；若仍失败，通常表示 Refresh Token 已失效或已被其他端轮换，请重新登录一次 WorkBuddy 或重新导出账号
 - 默认只监听 `127.0.0.1`；如果监听非回环地址且未设置 `--api-key`，启动时会打印安全警告
 - 本地 API Key 只用于校验访问反代的客户端，不会被转发到上游；`/__workbuddy/status` 与日志不会泄漏令牌或本地密钥
 - 透传模式适合继续使用 WorkBuddy 原生 `/v2/...` 接口；翻译模式适合把 WorkBuddy 模型接入其他 AI 软件
@@ -753,7 +755,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 需要先完成 `gh auth login`：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Tag v0.4.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Tag v0.5.0
 ```
 
 脚本会调用 `build-release.ps1`，然后：

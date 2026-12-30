@@ -32,15 +32,20 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
+use crate::accounts::{account_auth_bytes, update_account_auth, write_file_atomic};
 use crate::{
-    account_auth_path, decrypt_auth_file, decrypt_value, default_accounts_dir, default_config_dir,
-    find_account, inspect_auth, jwt_summary, list_accounts, log_line, materialize_account, now_ms,
-    parse_at_rest_key, read_json, AUTH_REL,
+    account_auth_path, build_aad, decrypt_auth_file, decrypt_value, default_accounts_dir,
+    default_config_dir, find_account, inspect_auth, jwt_summary, list_accounts, log_line,
+    materialize_account, now_ms, parse_at_rest_key, read_json, AUTH_REL,
 };
 
 /// Reserved local path prefix for proxy control endpoints.
@@ -76,6 +81,9 @@ pub struct TokenInfo {
     pub uid: String,
     pub nickname: Option<String>,
     pub expires_at_ms: Option<u64>,
+    pub refresh_token: Option<String>,
+    pub refresh_expires_at_ms: Option<u64>,
+    pub domain: Option<String>,
 }
 
 /// An access token already decrypted in memory (for example from an encrypted
@@ -88,6 +96,11 @@ pub struct InlineCredential {
     pub enterprise_id: Option<String>,
     pub domain: Option<String>,
     pub expires_at: Option<u64>,
+    pub refresh_token: Option<String>,
+    pub refresh_expires_at: Option<u64>,
+    /// Saved-account id when this credential came from the account store, so a
+    /// refreshed token can be persisted back to the vault.
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +147,14 @@ pub struct ProxyConfig {
     pub default_model: String,
     /// Models exposed by `GET /v1/models`.
     pub models: Vec<ModelInfo>,
+    /// Optional override for the token refresh endpoint
+    /// (defaults to `https://<auth.domain>/v2/plugin/auth/token/refresh`).
+    pub refresh_endpoint: Option<String>,
+    /// Account store directory for persisting refreshed vault credentials.
+    pub accounts_dir: Option<PathBuf>,
+    /// Unlocked vault key, used to write refreshed credentials back to the
+    /// encrypted account store.
+    pub vault_key: Option<[u8; 32]>,
 }
 
 impl Default for ProxyConfig {
@@ -160,6 +181,9 @@ impl Default for ProxyConfig {
             verbose: false,
             default_model: DEFAULT_MODEL.to_string(),
             models: load_product_models(),
+            refresh_endpoint: None,
+            accounts_dir: None,
+            vault_key: None,
         }
     }
 }
@@ -175,6 +199,9 @@ impl ProxyConfig {
             enterprise_id: None,
             domain: None,
             expires_at: None,
+            refresh_token: None,
+            refresh_expires_at: None,
+            account_id: None,
         });
         cfg
     }
@@ -544,11 +571,33 @@ fn token_from_decrypted(value: &Value) -> Result<TokenInfo> {
         .pointer("/auth/expiresAt")
         .and_then(Value::as_u64)
         .or_else(|| value.pointer("/auth/expiresAt").and_then(Value::as_f64).map(|f| f as u64));
+    let refresh_token = value
+        .pointer("/auth/refreshToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let refresh_expires_at_ms = value
+        .pointer("/auth/refreshExpiresAt")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .pointer("/auth/refreshExpiresAt")
+                .and_then(Value::as_f64)
+                .map(|f| f as u64)
+        });
+    let domain = value
+        .pointer("/auth/domain")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
     Ok(TokenInfo {
         access_token,
         uid,
         nickname,
         expires_at_ms,
+        refresh_token,
+        refresh_expires_at_ms,
+        domain,
     })
 }
 
@@ -561,6 +610,8 @@ struct CachedCredential {
     enterprise_id: Option<String>,
     domain: Option<String>,
     expires_at: Option<u64>,
+    refresh_token: Option<String>,
+    refresh_expires_at: Option<u64>,
     key_id: String,
     loaded_at_ms: u128,
 }
@@ -640,6 +691,20 @@ impl TokenCache {
         let expires_at = info
             .expires_at_ms
             .or_else(|| jwt_exp_ms(&access_token));
+        let refresh_token = decrypted
+            .pointer("/auth/refreshToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let refresh_expires_at = decrypted
+            .pointer("/auth/refreshExpiresAt")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                decrypted
+                    .pointer("/auth/refreshExpiresAt")
+                    .and_then(Value::as_f64)
+                    .map(|f| f as u64)
+            });
 
         let cred = CachedCredential {
             mtime,
@@ -649,6 +714,8 @@ impl TokenCache {
             enterprise_id,
             domain,
             expires_at,
+            refresh_token,
+            refresh_expires_at,
             key_id: self.key_id.clone(),
             loaded_at_ms: now_ms(),
         };
@@ -692,6 +759,98 @@ fn credential_expired(cred: &CachedCredential) -> bool {
         .unwrap_or(false)
 }
 
+fn credential_expiring(cred: &CachedCredential) -> bool {
+    cred.expires_at
+        .map(|exp| u128::from(exp) <= now_ms().saturating_add(5 * 60 * 1000))
+        .unwrap_or(false)
+}
+
+fn refresh_token_usable(cred: &CachedCredential) -> bool {
+    cred.refresh_token
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        && cred
+            .refresh_expires_at
+            .map(|exp| u128::from(exp) > now_ms())
+            .unwrap_or(true)
+}
+
+fn encrypt_auth_field(key: &[u8; 32], key_id: &str, plaintext: &str) -> Result<Value> {
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut nonce_bytes)
+        .map_err(|err| anyhow::anyhow!("生成随机 nonce 失败: {err}"))?;
+    let aad = build_aad(key_id, 1, false);
+    let cipher = Aes256Gcm::new_from_slice(key).context("无效的 AES 密钥")?;
+    let mut ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: &aad,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("加密登录凭据失败"))?;
+    if ciphertext.len() < 16 {
+        bail!("加密结果长度异常");
+    }
+    let tag = ciphertext.split_off(ciphertext.len() - 16);
+    let envelope = json!({
+        "suite": 1,
+        "keyId": key_id,
+        "nonce": STANDARD.encode(nonce_bytes),
+        "authTag": STANDARD.encode(tag),
+        "ciphertext": STANDARD.encode(ciphertext),
+    });
+    let envelope_text = STANDARD.encode(serde_json::to_vec(&envelope)?);
+    Ok(json!({"$wbEncrypted": 1, "envelope": envelope_text}))
+}
+
+fn merge_auth_after_refresh(old_auth: &Value, data: &Value) -> Result<Value> {
+    let mut auth = old_auth.as_object().cloned().unwrap_or_default();
+    if let Some(obj) = data.as_object() {
+        for (key, value) in obj {
+            if !value.is_null() {
+                auth.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let now = now_ms() as u64;
+    auth.insert("lastRefreshTime".to_string(), json!(now));
+    // A refresh response usually carries `expiresIn` instead of an absolute
+    // `expiresAt`. Recompute the absolute timestamp from the fresh relative
+    // value, otherwise the stale old `expiresAt` would be kept forever.
+    let fresh_expires_at = data.get("expiresAt").and_then(Value::as_u64);
+    if let Some(exp) = fresh_expires_at {
+        auth.insert("expiresAt".to_string(), json!(exp));
+    } else if let Some(secs) = data.get("expiresIn").and_then(Value::as_u64) {
+        auth.insert(
+            "expiresAt".to_string(),
+            json!(now.saturating_add(secs.saturating_mul(1000))),
+        );
+    }
+    let fresh_refresh_expires_at = data.get("refreshExpiresAt").and_then(Value::as_u64);
+    if let Some(exp) = fresh_refresh_expires_at {
+        auth.insert("refreshExpiresAt".to_string(), json!(exp));
+    } else if let Some(secs) = data.get("refreshExpiresIn").and_then(Value::as_u64) {
+        auth.insert(
+            "refreshExpiresAt".to_string(),
+            json!(now.saturating_add(secs.saturating_mul(1000))),
+        );
+    }
+    for field in ["accessToken", "refreshToken"] {
+        if auth
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            bail!("刷新令牌响应缺少 {field}");
+        }
+    }
+    Ok(Value::Object(auth))
+}
+
 #[derive(Default)]
 struct Counters {
     total: AtomicU64,
@@ -705,6 +864,9 @@ struct ProxyState {
     config: ProxyConfig,
     agent: ureq::Agent,
     cache: TokenCache,
+    inline_current: Mutex<Vec<InlineCredential>>,
+    refresh_lock: Mutex<()>,
+    refresh_failures: Mutex<HashMap<String, (u128, String)>>,
     cursor: AtomicUsize,
     counters: Counters,
     started_at_ms: u128,
@@ -721,10 +883,14 @@ impl ProxyState {
             .timeout_write(Duration::from_secs(60))
             .redirects(0)
             .build();
+        let inline_current = Mutex::new(config.inline_credentials.clone());
         Ok(Self {
             config,
             agent,
             cache,
+            inline_current,
+            refresh_lock: Mutex::new(()),
+            refresh_failures: Mutex::new(HashMap::new()),
             cursor: AtomicUsize::new(0),
             counters: Counters::default(),
             started_at_ms: now_ms(),
@@ -755,9 +921,11 @@ impl ProxyState {
         if index < files {
             self.cache.load(&self.config.targets[index].auth_path, force)
         } else {
-            let inline = self
-                .config
-                .inline_credentials
+            let list = self
+                .inline_current
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let inline = list
                 .get(index - files)
                 .context("内部错误：凭据槽位越界")?;
             if inline.access_token.trim().is_empty() {
@@ -775,9 +943,496 @@ impl ProxyState {
                 enterprise_id: inline.enterprise_id.clone(),
                 domain: inline.domain.clone(),
                 expires_at: inline.expires_at,
+                refresh_token: inline.refresh_token.clone(),
+                refresh_expires_at: inline.refresh_expires_at,
                 key_id: self.cache.key_id.clone(),
                 loaded_at_ms: now_ms(),
             })
+        }
+    }
+
+    /// Load a credential and proactively refresh it when the access token is
+    /// about to expire and a refresh token is available.
+    fn load_slot_fresh(&self, index: usize) -> Result<CachedCredential> {
+        let cred = self.load_slot(index, false)?;
+        Ok(self.maybe_refresh(index, cred))
+    }
+
+    fn maybe_refresh(&self, index: usize, cred: CachedCredential) -> CachedCredential {
+        if !credential_expiring(&cred) || !refresh_token_usable(&cred) {
+            return cred;
+        }
+        let key = index.to_string();
+        {
+            let failures = self
+                .refresh_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((at, _)) = failures.get(&key) {
+                if now_ms().saturating_sub(*at) < 15_000 {
+                    return cred;
+                }
+            }
+        }
+        match self.refresh_slot(index, &cred.access_token) {
+            Ok(updated) => {
+                self.refresh_failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                updated
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                let mut failures = self
+                    .refresh_failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let first = failures
+                    .insert(key, (now_ms(), message.clone()))
+                    .is_none();
+                drop(failures);
+                if first {
+                    let _ = log_line(&format!(
+                        "proxy: proactive token refresh for {} failed: {message}",
+                        self.slot_label(index)
+                    ));
+                }
+                cred
+            }
+        }
+    }
+
+    /// After an upstream 401, decide how to retry:
+    /// 1. reuse the same slot if its auth file was refreshed externally,
+    /// 2. refresh the token ourselves via the WorkBuddy refresh endpoint,
+    /// 3. rotate to the next account when `rotate` is enabled.
+    fn recent_refresh_failure(&self, index: usize) -> Option<String> {
+        let failures = self
+            .refresh_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        failures.get(&index.to_string()).and_then(|(at, message)| {
+            if now_ms().saturating_sub(*at) < 15_000 {
+                Some(message.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn prepare_retry_after_401(&self, index: usize, cred: &CachedCredential) -> Option<usize> {
+        let label = self.slot_label(index).to_string();
+
+        // 1. Re-read the same slot and check for an externally refreshed token.
+        let mut refreshed = false;
+        match self.load_slot(index, true) {
+            Ok(newer) if newer.access_token != cred.access_token => {
+                let _ = log_line(&format!(
+                    "proxy: credential for {label} changed externally; retrying with the new token"
+                ));
+                refreshed = true;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let _ = log_line(&format!(
+                    "proxy: reloading credential for {label} after 401 failed: {err:#}"
+                ));
+            }
+        }
+        if !refreshed {
+            // 2. Ask the auth service for a new token (works without WorkBuddy
+            //    desktop running as long as the refresh token is still valid).
+            //    A recent failure suppresses repeated calls to the auth service.
+            if let Some(previous) = self.recent_refresh_failure(index) {
+                let _ = log_line(&format!(
+                    "proxy: skipping token refresh for {label} after recent failure: {previous}"
+                ));
+            } else {
+                match self.refresh_slot(index, &cred.access_token) {
+                    Ok(newer) if newer.access_token != cred.access_token => {
+                        let _ = log_line(&format!(
+                            "proxy: auto-refreshed token for {label} after 401; retrying"
+                        ));
+                        self.refresh_failures
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&index.to_string());
+                        refreshed = true;
+                    }
+                    Ok(_) => {
+                        let _ = log_line(&format!(
+                            "proxy: refresh for {label} returned the same access token"
+                        ));
+                    }
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        let _ = log_line(&format!(
+                            "proxy: auto-refresh after 401 for {label} failed: {message}; please sign in to WorkBuddy again if this persists"
+                        ));
+                        self.refresh_failures
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(index.to_string(), (now_ms(), message));
+                    }
+                }
+            }
+        }
+        if refreshed {
+            return Some(index);
+        }
+
+        // 3. Multi-account rotation: let the caller try the next account.
+        if self.config.rotate && self.slot_count() > 1 {
+            let next = self.next_index(index);
+            if next != index {
+                return Some(next);
+            }
+        }
+        None
+    }
+
+    fn refresh_domain(&self, cred_domain: Option<&str>) -> String {
+        if let Some(domain) = cred_domain.map(str::trim).filter(|s| !s.is_empty()) {
+            return domain.to_string();
+        }
+        match self.config.region {
+            ProxyRegion::Cn => "www.workbuddy.cn".to_string(),
+            ProxyRegion::Global => "www.workbuddy.ai".to_string(),
+        }
+    }
+
+    fn refresh_url(&self, domain: &str) -> String {
+        if let Some(url) = self
+            .config
+            .refresh_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return url.to_string();
+        }
+        if domain.starts_with("http://") || domain.starts_with("https://") {
+            format!(
+                "{}/v2/plugin/auth/token/refresh",
+                domain.trim_end_matches('/')
+            )
+        } else {
+            format!("https://{domain}/v2/plugin/auth/token/refresh")
+        }
+    }
+
+    fn request_token_refresh(
+        &self,
+        url: &str,
+        header_domain: &str,
+        refresh_token: &str,
+    ) -> Result<Value> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(self.config.connect_timeout_secs.min(30)))
+            .timeout_read(Duration::from_secs(self.config.read_timeout_secs.min(60)))
+            .timeout_write(Duration::from_secs(30))
+            .redirects(0)
+            .build();
+        let result = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .set("X-Domain", header_domain)
+            .set("X-Refresh-Token", refresh_token)
+            .set("X-Auth-Refresh-Source", "plugin")
+            .set(
+                "User-Agent",
+                &format!("WorkBuddy/{}", WORKBUDDY_CLIENT_VERSION),
+            )
+            .send_string("{}");
+        let resp = match result {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(_, resp)) => resp,
+            Err(err) => bail!("刷新令牌请求失败: {err}"),
+        };
+        let status = resp.status();
+        let text = resp.into_string().unwrap_or_default();
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let api_message = || -> String {
+            value
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(300)
+                .collect::<String>()
+        };
+        if status >= 400 {
+            let msg = api_message();
+            if msg.is_empty() {
+                bail!("刷新令牌失败: HTTP {status}");
+            }
+            bail!("刷新令牌失败: HTTP {status}: {msg}");
+        }
+        if value.is_null() {
+            bail!("刷新令牌响应不是有效 JSON");
+        }
+        if let Some(code) = value.get("code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = api_message();
+                if msg.is_empty() {
+                    bail!("刷新令牌失败: code {code}");
+                }
+                bail!("刷新令牌失败: code {code}: {msg}");
+            }
+        }
+        let data = value
+            .get("data")
+            .filter(|v| v.is_object())
+            .context("刷新令牌响应缺少 data")?;
+        if data
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            bail!("刷新令牌响应缺少 accessToken");
+        }
+        Ok(data.clone())
+    }
+
+    /// Refresh the credential in a slot and persist it (auth file or in-memory
+    /// inline credential). Only one refresh runs at a time to avoid rotating
+    /// the same refresh token concurrently.
+    fn refresh_slot(&self, index: usize, stale_access_token: &str) -> Result<CachedCredential> {
+        let _guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let files = self.config.targets.len();
+        if index < files {
+            let path = self.config.targets[index].auth_path.clone();
+            let label = self.config.targets[index].label.clone();
+
+            let current = self.load_slot(index, true)?;
+            if current.access_token != stale_access_token && !credential_expiring(&current) {
+                return Ok(current);
+            }
+            let refresh_token = current
+                .refresh_token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .with_context(|| {
+                    format!(
+                        "账号「{label}」登录凭据中没有 refreshToken，无法自动刷新，请重新登录 WorkBuddy"
+                    )
+                })?;
+            if let Some(exp) = current.refresh_expires_at {
+                if u128::from(exp) <= now_ms() {
+                    bail!("账号「{label}」的 Refresh Token 已过期，请重新登录 WorkBuddy");
+                }
+            }
+            let domain = self.refresh_domain(current.domain.as_deref());
+            let url = self.refresh_url(&domain);
+            let header_domain = domain
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .to_string();
+            let snapshot = fs::read(&path)
+                .with_context(|| format!("无法读取登录文件: {}", path.display()))?;
+
+            let fresh = self.request_token_refresh(&url, &header_domain, &refresh_token)?;
+
+            // If the file changed while our refresh request was in flight (for
+            // example the desktop app refreshed it), prefer the newer file.
+            let latest = fs::read(&path).unwrap_or_default();
+            if latest != snapshot {
+                let newer = self.load_slot(index, true)?;
+                if newer.access_token != stale_access_token {
+                    let _ = log_line(&format!(
+                        "proxy: auth file for {label} changed during token refresh; using the newer file token"
+                    ));
+                    return Ok(newer);
+                }
+            }
+
+            let mut raw_value: Value =
+                serde_json::from_slice(&latest).context("登录文件不是有效 JSON")?;
+            let mut decrypted = raw_value.clone();
+            decrypt_value(&mut decrypted, &self.cache.key, &self.cache.key_id)
+                .context("解密登录文件失败（无法写回刷新后的令牌）")?;
+            let old_auth = decrypted.get("auth").cloned().unwrap_or_else(|| json!({}));
+            let merged = merge_auth_after_refresh(&old_auth, &fresh)?;
+            let access_plain = merged
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .context("刷新后的 accessToken 为空")?
+                .to_string();
+            let refresh_plain = merged
+                .get("refreshToken")
+                .and_then(Value::as_str)
+                .context("刷新后的 refreshToken 为空")?
+                .to_string();
+            let mut auth_write = merged;
+            auth_write["accessToken"] =
+                encrypt_auth_field(&self.cache.key, &self.cache.key_id, &access_plain)?;
+            auth_write["refreshToken"] =
+                encrypt_auth_field(&self.cache.key, &self.cache.key_id, &refresh_plain)?;
+            raw_value["auth"] = auth_write;
+            let bytes = serde_json::to_vec(&raw_value)?;
+            write_file_atomic(&path, &bytes, 5)
+                .with_context(|| format!("写入刷新后的登录文件失败: {}", path.display()))?;
+
+            let updated = self.load_slot(index, true)?;
+            self.expired_warned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&label);
+            let _ = log_line(&format!(
+                "proxy: auto-refreshed access token for account {} (expiresAt={})",
+                label,
+                updated.expires_at.unwrap_or(0)
+            ));
+            Ok(updated)
+        } else {
+            let inline_idx = index - files;
+            let current = {
+                let list = self
+                    .inline_current
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                list.get(inline_idx).cloned().context("内部错误：凭据槽位越界")?
+            };
+            if current.access_token != stale_access_token
+                && current
+                    .expires_at
+                    .map(|exp| u128::from(exp) > now_ms())
+                    .unwrap_or(true)
+            {
+                return self.load_slot(index, false);
+            }
+            let label = current.label.clone();
+            let refresh_token = current
+                .refresh_token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .with_context(|| {
+                    format!(
+                        "账号「{label}」登录凭据中没有 refreshToken，无法自动刷新，请重新登录 WorkBuddy"
+                    )
+                })?;
+            if let Some(exp) = current.refresh_expires_at {
+                if u128::from(exp) <= now_ms() {
+                    bail!("账号「{label}」的 Refresh Token 已过期，请重新登录 WorkBuddy");
+                }
+            }
+            let domain = self.refresh_domain(current.domain.as_deref());
+            let url = self.refresh_url(&domain);
+            let header_domain = domain
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .to_string();
+            let fresh = self.request_token_refresh(&url, &header_domain, &refresh_token)?;
+            let old_auth = json!({
+                "accessToken": current.access_token,
+                "refreshToken": current.refresh_token,
+                "expiresAt": current.expires_at,
+                "refreshExpiresAt": current.refresh_expires_at,
+                "domain": current.domain,
+            });
+            let merged = merge_auth_after_refresh(&old_auth, &fresh)?;
+            {
+                let mut list = self
+                    .inline_current
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = list
+                    .get_mut(inline_idx)
+                    .context("内部错误：凭据槽位越界")?;
+                entry.access_token = merged
+                    .get("accessToken")
+                    .and_then(Value::as_str)
+                    .context("刷新后的 accessToken 为空")?
+                    .to_string();
+                entry.refresh_token = merged
+                    .get("refreshToken")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                entry.expires_at = merged.get("expiresAt").and_then(Value::as_u64);
+                entry.refresh_expires_at =
+                    merged.get("refreshExpiresAt").and_then(Value::as_u64);
+                if entry.domain.is_none() {
+                    entry.domain = merged
+                        .get("domain")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+            }
+            // Persist the refreshed token pair back into the account store so
+            // it survives a proxy restart. Failure here does not invalidate
+            // the in-memory refreshed token.
+            if let (Some(account_id), Some(accounts_dir)) = (
+                current.account_id.as_deref(),
+                self.config.accounts_dir.as_deref(),
+            ) {
+                let persist = || -> Result<()> {
+                    let raw = account_auth_bytes(
+                        accounts_dir,
+                        self.config.vault_key.as_ref(),
+                        account_id,
+                    )?;
+                    let mut value: Value =
+                        serde_json::from_slice(&raw).context("已保存账号数据不是有效 JSON")?;
+                    let mut decrypted = value.clone();
+                    decrypt_value(&mut decrypted, &self.cache.key, &self.cache.key_id)
+                        .context("解密已保存账号失败")?;
+                    let old_auth = decrypted
+                        .get("auth")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let merged = merge_auth_after_refresh(&old_auth, &fresh)?;
+                    let access_plain = merged
+                        .get("accessToken")
+                        .and_then(Value::as_str)
+                        .context("刷新后的 accessToken 为空")?
+                        .to_string();
+                    let refresh_plain = merged
+                        .get("refreshToken")
+                        .and_then(Value::as_str)
+                        .context("刷新后的 refreshToken 为空")?
+                        .to_string();
+                    let mut auth_write = merged;
+                    auth_write["accessToken"] = encrypt_auth_field(
+                        &self.cache.key,
+                        &self.cache.key_id,
+                        &access_plain,
+                    )?;
+                    auth_write["refreshToken"] = encrypt_auth_field(
+                        &self.cache.key,
+                        &self.cache.key_id,
+                        &refresh_plain,
+                    )?;
+                    value["auth"] = auth_write;
+                    let bytes = serde_json::to_vec(&value)?;
+                    update_account_auth(
+                        accounts_dir,
+                        self.config.vault_key.as_ref(),
+                        account_id,
+                        &bytes,
+                    )
+                };
+                if let Err(err) = persist() {
+                    let _ = log_line(&format!(
+                        "proxy: auto-refreshed token for {label} could not be saved to the account vault: {err:#}"
+                    ));
+                }
+            }
+            let updated = self.load_slot(index, false)?;
+            self.expired_warned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&label);
+            let _ = log_line(&format!(
+                "proxy: auto-refreshed access token for account {} (expiresAt={})",
+                label,
+                updated.expires_at.unwrap_or(0)
+            ));
+            Ok(updated)
         }
     }
 
@@ -785,17 +1440,20 @@ impl ProxyState {
     /// up at startup instead of on the first proxied request.
     fn validate_targets(&self) -> Result<()> {
         for (idx, target) in self.config.targets.iter().enumerate() {
-            self.load_slot(idx, true).with_context(|| {
+            let cred = self.load_slot(idx, true).with_context(|| {
                 format!(
                     "账号「{}」登录凭据校验失败 ({})",
                     target.label,
                     target.auth_path.display()
                 )
             })?;
+            let _ = self.maybe_refresh(idx, cred);
         }
         for (offset, inline) in self.config.inline_credentials.iter().enumerate() {
-            self.load_slot(self.config.targets.len() + offset, true)
+            let idx = self.config.targets.len() + offset;
+            let cred = self.load_slot(idx, true)
                 .with_context(|| format!("账号「{}」登录凭据校验失败", inline.label))?;
+            let _ = self.maybe_refresh(idx, cred);
         }
         Ok(())
     }
@@ -1226,7 +1884,7 @@ fn handle_request(state: &Arc<ProxyState>, mut request: Request) -> Result<()> {
 
     loop {
         let label = state.slot_label(index).to_string();
-        let cred = match state.load_slot(index, attempt > 0) {
+        let cred = match state.load_slot_fresh(index) {
             Ok(cred) => cred,
             Err(err) => {
                 state.counters.errors.fetch_add(1, Ordering::Relaxed);
@@ -1274,26 +1932,33 @@ fn handle_request(state: &Arc<ProxyState>, mut request: Request) -> Result<()> {
                     cors,
                 );
             }
-            Ok(resp) if resp.status() == 401 && attempt + 1 < max_attempts => {
-                state.counters.retries.fetch_add(1, Ordering::Relaxed);
-                attempt += 1;
-                let next = if state.config.rotate && state.slot_count() > 1 {
-                    state.next_index(index)
-                } else {
-                    index
-                };
-                let _ = log_line(&format!(
-                    "proxy: upstream 401 for {}, retrying with {} (attempt {}/{})",
-                    upstream_url,
-                    state.slot_label(next),
-                    attempt + 1,
-                    max_attempts
-                ));
-                index = next;
-                continue;
-            }
             Ok(resp) => {
+                if resp.status() == 401 && attempt + 1 < max_attempts {
+                    if let Some(next) = state.prepare_retry_after_401(index, &cred) {
+                        state.counters.retries.fetch_add(1, Ordering::Relaxed);
+                        attempt += 1;
+                        let _ = log_line(&format!(
+                            "proxy: upstream 401 for {}, retrying with {} (attempt {}/{})",
+                            upstream_url,
+                            state.slot_label(next),
+                            attempt + 1,
+                            max_attempts
+                        ));
+                        index = next;
+                        continue;
+                    }
+                }
                 let status = resp.status();
+                let notice = if status == 401 {
+                    if let Some(reason) = state.recent_refresh_failure(index) {
+                        let _ = log_line(&format!(
+                            "proxy: account {label} still rejected with 401 after refresh failure ({reason}); sign in to WorkBuddy again"
+                        ));
+                    }
+                    Some("token-rejected; refresh-failed-or-unavailable; sign-in-to-WorkBuddy")
+                } else {
+                    None
+                };
                 if status >= 400 {
                     state.counters.errors.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -1314,7 +1979,7 @@ fn handle_request(state: &Arc<ProxyState>, mut request: Request) -> Result<()> {
                         started.elapsed(),
                     );
                 }
-                return relay_response(request, resp, &info.method, cors);
+                return relay_response(request, resp, &info.method, cors, notice.as_deref());
             }
         }
     }
@@ -1360,7 +2025,7 @@ fn send_translated(
     let mut attempt = 0usize;
     loop {
         let label = state.slot_label(index).to_string();
-        let cred = match state.load_slot(index, attempt > 0) {
+        let cred = match state.load_slot_fresh(index) {
             Ok(cred) => cred,
             Err(err) => {
                 state.counters.errors.fetch_add(1, Ordering::Relaxed);
@@ -1392,25 +2057,22 @@ fn send_translated(
                 }
                 return Err((502, format!("请求上游失败 ({url}): {msg}")));
             }
-            Ok(resp) if resp.status() == 401 && attempt + 1 < max_attempts => {
-                state.counters.retries.fetch_add(1, Ordering::Relaxed);
-                attempt += 1;
-                let next = if state.config.rotate && state.slot_count() > 1 {
-                    state.next_index(index)
-                } else {
-                    index
-                };
-                let _ = log_line(&format!(
-                    "proxy: upstream 401 for {}, retrying with {} (attempt {}/{})",
-                    url,
-                    state.slot_label(next),
-                    attempt + 1,
-                    max_attempts
-                ));
-                index = next;
-                continue;
-            }
             Ok(resp) => {
+                if resp.status() == 401 && attempt + 1 < max_attempts {
+                    if let Some(next) = state.prepare_retry_after_401(index, &cred) {
+                        state.counters.retries.fetch_add(1, Ordering::Relaxed);
+                        attempt += 1;
+                        let _ = log_line(&format!(
+                            "proxy: upstream 401 for {}, retrying with {} (attempt {}/{})",
+                            url,
+                            state.slot_label(next),
+                            attempt + 1,
+                            max_attempts
+                        ));
+                        index = next;
+                        continue;
+                    }
+                }
                 let status = resp.status();
                 if status >= 400 {
                     state.counters.errors.fetch_add(1, Ordering::Relaxed);
@@ -1516,7 +2178,7 @@ fn proxy_chat(
     if resp.status() >= 400 {
         let status = resp.status();
         let text = resp.into_string().unwrap_or_default();
-        let value = match serde_json::from_str::<Value>(&text) {
+        let mut value = match serde_json::from_str::<Value>(&text) {
             Ok(v) if v.get("error").is_some() => v,
             _ => openai_error(
                 &upstream_error_message(status, &text),
@@ -1524,6 +2186,17 @@ fn proxy_chat(
                 Some("upstream_error"),
             ),
         };
+        if status == 401 {
+            if let Some(message) = value
+                .pointer_mut("/error/message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                let mut hint = message;
+                hint.push_str("（自动刷新登录令牌失败或不可用，请重新登录 WorkBuddy 后重试）");
+                value["error"]["message"] = Value::String(hint);
+            }
+        }
         respond_json(request, status, &value, cors)?;
         return Ok(());
     }
@@ -1623,13 +2296,14 @@ fn proxy_messages(
     if resp.status() >= 400 {
         let status = resp.status();
         let text = resp.into_string().unwrap_or_default();
+        let mut message = upstream_error_message(status, &text);
+        if status == 401 {
+            message.push_str("（自动刷新登录令牌失败或不可用，请重新登录 WorkBuddy 后重试）");
+        }
         respond_json(
             request,
             status,
-            &anthropic_error(
-                &upstream_error_message(status, &text),
-                anthropic_error_type(status),
-            ),
+            &anthropic_error(&message, anthropic_error_type(status)),
             cors,
         )?;
         return Ok(());
@@ -1676,9 +2350,15 @@ fn warn_if_expired(state: &ProxyState, label: &str, cred: &CachedCredential) {
     }
     let mut warned = state.expired_warned.lock().unwrap_or_else(|e| e.into_inner());
     if warned.insert(label.to_string()) {
+        let can_refresh = cred.refresh_token.is_some();
         let _ = log_line(&format!(
-            "proxy: access token for account {} is expired; will forward anyway and reload after 401",
-            label
+            "proxy: access token for account {} is expired; {}",
+            label,
+            if can_refresh {
+                "automatic refresh was not possible, will retry after 401"
+            } else {
+                "no refreshToken available, please sign in to WorkBuddy again"
+            }
         ));
     }
 }
@@ -1760,6 +2440,7 @@ fn relay_response(
     resp: ureq::Response,
     method: &str,
     cors: bool,
+    notice: Option<&str>,
 ) -> Result<()> {
     let status = resp.status();
     let content_length = resp
@@ -1778,6 +2459,19 @@ fn relay_response(
             if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
                 headers.push(header);
             }
+        }
+    }
+    if let Some(notice) = notice {
+        let ascii: String = notice
+            .chars()
+            .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
+            .take(500)
+            .collect();
+        if let Ok(header) = Header::from_bytes(
+            b"X-WorkBuddy-Proxy-Notice".as_slice(),
+            ascii.as_bytes(),
+        ) {
+            headers.push(header);
         }
     }
     if cors {
@@ -1854,6 +2548,12 @@ fn build_status(state: &ProxyState) -> (u16, Value) {
                 "keyId": cred.key_id,
                 "expiresAt": cred.expires_at,
                 "accessExpired": credential_expired(&cred),
+                "refreshable": cred.refresh_token.is_some(),
+                "refreshExpiresAt": cred.refresh_expires_at,
+                "refreshExpired": cred
+                    .refresh_expires_at
+                    .map(|exp| u128::from(exp) <= now_ms())
+                    .unwrap_or(false),
                 "loadedAt": cred.loaded_at_ms,
             })),
             Err(err) => accounts.push(json!({

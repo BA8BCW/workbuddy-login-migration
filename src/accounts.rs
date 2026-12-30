@@ -504,6 +504,61 @@ fn write_account_raw(dir: &Path, id: &str, auth: &[u8], keyblob: Option<&[u8]>, 
     Ok(())
 }
 
+/// Read the raw (at-rest encrypted) auth JSON of a saved account.
+pub fn account_auth_bytes(
+    accounts_dir: &Path,
+    key: Option<&[u8; 32]>,
+    id: &str,
+) -> Result<Vec<u8>> {
+    let key = ensure_unlocked(accounts_dir, key)?;
+    let index = load_accounts(accounts_dir, key)?;
+    let meta = index
+        .accounts
+        .iter()
+        .find(|a| a.id == id)
+        .with_context(|| format!("未找到已保存账号: {id}"))?;
+    let (auth, _keyblob) = read_account_raw(accounts_dir, meta, key)?;
+    Ok(auth)
+}
+
+/// Replace a saved account's auth JSON (used when the proxy refreshes its
+/// access token in the background) and update expiry metadata in the index.
+pub fn update_account_auth(
+    accounts_dir: &Path,
+    key: Option<&[u8; 32]>,
+    id: &str,
+    auth_bytes: &[u8],
+) -> Result<()> {
+    let key_eff = ensure_unlocked(accounts_dir, key)?;
+    let value: Value =
+        serde_json::from_slice(auth_bytes).context("刷新后的登录数据不是有效 JSON")?;
+    let info = inspect_auth(&value)?;
+    let mut index = load_accounts(accounts_dir, key_eff)?;
+    let pos = index
+        .accounts
+        .iter()
+        .position(|a| a.id == id)
+        .with_context(|| format!("未找到已保存账号: {id}"))?;
+    let keyblob = read_account_raw(accounts_dir, &index.accounts[pos], key_eff)?.1;
+    write_account_raw(accounts_dir, id, auth_bytes, keyblob.as_deref(), key_eff)?;
+    {
+        let meta = &mut index.accounts[pos];
+        meta.expires_at = info.expires_at_ms;
+        meta.refresh_expires_at = info.refresh_expires_at_ms;
+        meta.key_id = info.key_id;
+        meta.field_count = info.field_count;
+        if !vault_enabled(accounts_dir) {
+            write_file_atomic(
+                &meta_path(accounts_dir, id),
+                serde_json::to_string_pretty(meta)?.as_bytes(),
+                5,
+            )?;
+        }
+    }
+    save_accounts(accounts_dir, key_eff, &index)?;
+    Ok(())
+}
+
 /// Enable master-password protection, migrating any existing plaintext accounts.
 pub fn init_vault(accounts_dir: &Path, password: &str) -> Result<[u8; 32]> {
     if vault_enabled(accounts_dir) {

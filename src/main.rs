@@ -773,6 +773,7 @@ fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     let mut inline_credentials = Vec::new();
     let mut rotate = args.rotate;
     let mut account_labels: Vec<String> = Vec::new();
+    let mut accounts_vault: Option<(PathBuf, Option<[u8; 32]>)> = None;
 
     if args.rotate || args.account.is_some() {
         let vkey = unlock_for_cli(&accounts_dir, args.vault_password.as_deref())?;
@@ -821,10 +822,14 @@ fn cmd_proxy(args: ProxyArgs) -> Result<()> {
                     access_token: token.access_token,
                     uid: token.uid,
                     enterprise_id: None,
-                    domain: None,
+                    domain: token.domain.clone(),
                     expires_at: token.expires_at_ms,
+                    refresh_token: token.refresh_token.clone(),
+                    refresh_expires_at: token.refresh_expires_at_ms,
+                    account_id: Some(meta.id.clone()),
                 });
             }
+            accounts_vault = Some((accounts_dir.clone(), vkey));
         } else {
             let source = if args.rotate {
                 ProxyCredentialSource::AllAccounts {
@@ -876,6 +881,8 @@ fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         max_body_bytes,
         cors: !args.no_cors,
         verbose: args.verbose,
+        accounts_dir: accounts_vault.as_ref().map(|(dir, _)| dir.clone()),
+        vault_key: accounts_vault.as_ref().and_then(|(_, key)| *key),
         ..ProxyConfig::default()
     };
     if let Some(model) = args.default_model.clone() {

@@ -1059,8 +1059,11 @@ impl App {
                             access_token: token.access_token,
                             uid: token.uid,
                             enterprise_id: None,
-                            domain: None,
+                            domain: token.domain.clone(),
                             expires_at: token.expires_at_ms,
+                            refresh_token: token.refresh_token.clone(),
+                            refresh_expires_at: token.refresh_expires_at_ms,
+                            account_id: Some(acct.id.clone()),
                         });
                     }
                     Err(err) => {
@@ -1080,8 +1083,11 @@ impl App {
                         access_token: token.access_token,
                         uid: token.uid,
                         enterprise_id: None,
-                        domain: None,
+                        domain: token.domain.clone(),
                         expires_at: token.expires_at_ms,
+                        refresh_token: token.refresh_token.clone(),
+                        refresh_expires_at: token.refresh_expires_at_ms,
+                        account_id: Some(acct.id.clone()),
                     });
                 }
                 Err(err) => {
@@ -1147,6 +1153,8 @@ impl App {
             cors: self.proxy_cors,
             verbose: self.proxy_verbose,
             default_model: model.clone(),
+            accounts_dir: Some(self.accounts_dir.clone()),
+            vault_key: self.vault_key,
             ..ProxyConfig::default()
         };
         if !cfg.models.iter().any(|m| m.id == model) {

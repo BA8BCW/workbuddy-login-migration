@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- **Proxy self-refresh without the WorkBuddy desktop app**: when the access token is
+  close to expiry (5 minutes) or the upstream returns 401, the proxy calls the
+  WorkBuddy token refresh endpoint itself, retries the request with the new token,
+  and keeps working even when WorkBuddy is not running.
+- Refreshed tokens for the local login file are re-encrypted with the at-rest key
+  and written back atomically; the proxy detects concurrent file changes made by
+  WorkBuddy so it never overwrites a newer token.
+- Refreshed tokens for encrypted-vault accounts are written back into the encrypted
+  account store (and account expiry metadata is updated), so they survive restarts.
+- Single-flight refresh locking and a 15-second failure cooldown prevent concurrent
+  requests from rotating the same refresh token repeatedly.
+- `refreshable`, `refreshExpiresAt` and `refreshExpired` fields in
+  `/__workbuddy/status` account summaries (refresh tokens are never exposed).
+- Clear guidance when refresh is impossible: pass-through 401 responses include
+  `X-WorkBuddy-Proxy-Notice`, and OpenAI/Anthropic translation errors suggest signing
+  in to WorkBuddy again.
+
+### Changed
+
+- Encrypted-vault credentials are refreshed in memory and persisted back to the
+  encrypted store instead of being treated as read-only.
+- README and SECURITY documentation updated for proxy-managed token refresh.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

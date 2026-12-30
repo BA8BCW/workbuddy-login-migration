@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.4.x | Yes |
-| 0.3.x and earlier | No (please upgrade) |
+| 0.5.x | Yes |
+| 0.4.x and earlier | No (please upgrade) |
 
 ## Reporting a vulnerability
 
@@ -39,8 +39,11 @@ Please **do not** open a public issue for security problems.
     `--api-key` in that case.
   - Tokens and local API keys are never logged, returned by `/__workbuddy/status`, or
     forwarded to upstream as client credentials.
-  - The proxy does not modify login files; token refresh is still performed by the
-    WorkBuddy desktop client.
+  - The proxy refreshes tokens itself when needed. For local login files it detects
+    concurrent external changes and writes the refreshed token pair back atomically,
+    re-encrypted with the existing at-rest key. For encrypted vault accounts the
+    refreshed credentials are written back to the encrypted account store. Refresh
+    tokens are never sent to clients or written to logs.
 - **Releases**: verify `SHA256SUMS.txt` from the release page before running binaries.
 
 ## Scope
